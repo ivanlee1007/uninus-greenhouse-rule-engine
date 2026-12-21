@@ -19,9 +19,10 @@ import const
 import engine
 import rules
 from engine import (
-    build_sensor_index, cooldown_expired, duration_qualified, edge_fires,
-    evaluate_condition, evaluate_group, evaluate_node, group_sensors,
-    resolve_target, rule_level_match,
+    apply_fire_policy, build_sensor_index, cooldown_expired,
+    duration_qualified, edge_fires, evaluate_condition, evaluate_group,
+    evaluate_node, group_sensors, new_runtime_entry, resolve_target,
+    rule_level_match,
 )
 from rules import (
     Condition, ConditionGroup, Target,
@@ -466,6 +467,186 @@ class TestEvaluateGroupDualLane(unittest.TestCase):
         ev = evaluate_group(g, {"sensor.t": "unavailable"}, {})
         self.assertEqual(ev.hits, ())
         self.assertIsNone(ev.control_hit)
+
+
+class TestGroupEvaluationLevels(unittest.TestCase):
+    """``GroupEvaluation.levels`` — per-rule level-match bookkeeping feed."""
+
+    def _group(self):
+        drive_on = mk_rule(id="r_on", name="開",
+                           conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                           actions=[{"kind": "device_turn_on", "target": "fan.a"}])
+        alarm = mk_rule(id="r_alarm", name="警報",
+                        conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=35)),
+                        actions=[{"kind": "fire_event", "event_type": "heat_alarm"}])
+        return validate_group({"id": "g", "name": "風扇", "rules": [drive_on, alarm]})
+
+    def test_levels_populated(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        self.assertEqual(ev.levels, {"r_on": True, "r_alarm": True})
+
+    def test_levels_false_when_unmatched(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "20"}, {})
+        self.assertEqual(ev.levels, {"r_on": False, "r_alarm": False})
+
+    def test_disabled_group_has_no_levels(self):
+        g = self._group()
+        g.enabled = False
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        self.assertEqual(ev.levels, {})
+
+    def test_disabled_rule_absent_from_levels(self):
+        g = self._group()
+        g.rules[1].enabled = False
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        self.assertNotIn("r_alarm", ev.levels)
+        self.assertIn("r_on", ev.levels)
+
+
+class TestFirePolicy(unittest.TestCase):
+    """apply_fire_policy — once-per-episode firing + runtime bookkeeping.
+
+    Fire = hit + qualified (duration) + cooldown-expired + not shadowed +
+    not already fired for the current match episode. Level rules re-arm when
+    they stop matching; edge rules fire once per transition (edge_fires
+    guarantees transition-only hits). Bookkeeping (prev/since/fired_episode/
+    last_fired/fired_count) is mutated in place — the runtime persists it.
+    """
+
+    def _judgment_group(self, **kw):
+        return validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r1", name="規則", cooldown=0, **kw,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+
+    def _run(self, runtime, group, states, now, **evkw):
+        """One runtime evaluation pass: build engine views → evaluate → fire policy."""
+        prev = {rid: rt.get("prev") for rid, rt in runtime.items()}
+        since = {rid: rt.get("since") for rid, rt in runtime.items()}
+        last = {rid: rt.get("last_fired") for rid, rt in runtime.items()}
+        ev = evaluate_group(group, states, {}, prev=prev, duration_since=since,
+                            now=now, last_fired=last, **evkw)
+        return ev, apply_fire_policy(ev, runtime, now)
+
+    def test_duration_delays_fire_then_fires_once_per_episode(self):
+        g = self._judgment_group(duration_seconds=30)
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1000.0)
+        self.assertEqual(fires, [])                       # episode just started
+        self.assertEqual(rt["r1"]["since"], 1000.0)
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1020.0)
+        self.assertEqual(fires, [])                       # only 20 s held
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1031.0)
+        self.assertEqual([h.rule.id for h in fires], ["r1"])   # 31 s >= 30 → fire
+        self.assertTrue(rt["r1"]["fired_episode"])
+        self.assertEqual(rt["r1"]["fired_count"], 1)
+        self.assertEqual(rt["r1"]["last_fired"], 1031.0)
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1100.0)
+        self.assertEqual(fires, [])                       # same episode: no re-fire
+
+    def test_rearm_on_non_match(self):
+        g = self._judgment_group(duration_seconds=0)
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1000.0)
+        self.assertEqual(len(fires), 1)
+        _, fires = self._run(rt, g, {"sensor.t": "20"}, 1010.0)   # non-match
+        self.assertEqual(fires, [])
+        self.assertIsNone(rt["r1"]["since"])
+        self.assertIs(rt["r1"]["prev"], False)
+        self.assertFalse(rt["r1"]["fired_episode"])
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1020.0)   # new episode
+        self.assertEqual(len(fires), 1)
+        self.assertEqual(rt["r1"]["fired_count"], 2)
+
+    def test_cooldown_gates_refire_after_rearm(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r1", cooldown=180,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40"}, 1000.0)      # fires
+        self._run(rt, g, {"sensor.t": "20"}, 1010.0)      # re-arm
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1100.0)
+        self.assertEqual(fires, [])                        # 100 s < 180 cooldown
+        self.assertFalse(rt["r1"]["fired_episode"])        # fire still pending
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1200.0)
+        self.assertEqual(len(fires), 1)                    # 200 s >= 180 → fires
+
+    def test_shadowed_control_hit_never_fires(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r1", cooldown=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "device_turn_on", "target": "fan.a"}]),
+            mk_rule(id="r2", cooldown=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=25)),
+                    actions=[{"kind": "device_turn_off", "target": "fan.a"}]),
+        ]})
+        rt: dict = {}
+        ev, fires = self._run(rt, g, {"sensor.t": "30"}, 1000.0)
+        self.assertEqual([h.rule.id for h in ev.hits], ["r1", "r2"])
+        self.assertEqual([h.rule.id for h in fires], ["r1"])   # r2 shadowed
+        self.assertFalse(rt["r2"]["fired_episode"])
+
+    def test_judgment_hit_fires_alongside_control(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_on", cooldown=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "device_turn_on", "target": "fan.a"}]),
+            mk_rule(id="r_alarm", cooldown=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=35)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_on", "r_alarm"])
+
+    def test_edge_rule_fires_on_transition(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_e", trigger="edge", edge_direction="rising", cooldown=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=35)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40"}, 1000.0)      # first sight: no history
+        self.assertIs(rt["r_e"]["prev"], True)
+        self._run(rt, g, {"sensor.t": "40"}, 1010.0)      # still matched: no edge
+        self._run(rt, g, {"sensor.t": "20"}, 1020.0)      # falls below
+        _, fires = self._run(rt, g, {"sensor.t": "40"}, 1030.0)   # rising edge
+        self.assertEqual([h.rule.id for h in fires], ["r_e"])
+        self.assertTrue(fires[0].edge)
+
+    def test_absent_rules_leave_bookkeeping_untouched(self):
+        g = validate_group({"id": "g", "name": "G", "rules": []})
+        rt = {"old": new_runtime_entry()}
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        fires = apply_fire_policy(ev, rt, 1000.0)
+        self.assertEqual(fires, [])
+        self.assertEqual(rt, {"old": new_runtime_entry()})
+
+    def test_new_runtime_entry_shape(self):
+        rt = new_runtime_entry()
+        self.assertEqual(rt, {"last_fired": None, "fired_count": 0,
+                              "prev": None, "since": None,
+                              "fired_episode": False})
+
+
+class TestEdgeDurationInvariant(unittest.TestCase):
+    """Edge rules fire once per transition — a duration gate would silently
+    never fire (the transition is consumed while waiting), so validation
+    rejects trigger=edge with duration_seconds > 0. Use cooldown for repeat
+    limiting."""
+
+    def test_edge_with_duration_rejected(self):
+        with self.assertRaises(ValueError):
+            mk_rule(trigger="edge", edge_direction="rising", duration_seconds=5)
+
+    def test_edge_with_zero_duration_ok(self):
+        r = mk_rule(trigger="edge", edge_direction="rising", duration_seconds=0)
+        self.assertEqual(r.duration_seconds, 0.0)
 
 
 if __name__ == "__main__":

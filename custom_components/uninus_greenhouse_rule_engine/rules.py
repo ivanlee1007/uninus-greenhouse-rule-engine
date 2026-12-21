@@ -338,6 +338,14 @@ def validate_rule(raw) -> Rule:
     duration = float(duration)
     if duration < 0:
         raise ValueError("rule.duration_seconds must be >= 0")
+    if trigger == "edge" and duration > 0:
+        # An edge hit is instantaneous — a duration gate would consume the
+        # transition while waiting and the rule would never fire. Repeat
+        # limiting on edge rules is cooldown's job.
+        raise ValueError(
+            "edge rules cannot have duration_seconds > 0 "
+            "(use cooldown to limit repeats)"
+        )
 
     cooldown = raw.get("cooldown", DEFAULT_RULE_COOLDOWN)
     if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)):

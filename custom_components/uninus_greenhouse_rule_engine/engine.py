@@ -24,7 +24,7 @@ Safety invariants (M8 parity, carried over):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 try:  # package import (runtime)
     from .const import NO_READING
@@ -55,11 +55,18 @@ class RuleHit:
 
 @dataclass(frozen=True)
 class GroupEvaluation:
-    """Result of one group pass: every hit + the control-lane chain winner."""
+    """Result of one group pass: every hit + the control-lane chain winner.
+
+    ``levels`` maps rule_id → the raw LEVEL match of every enabled rule
+    (before edge transformation) — the runtime feed for bookkeeping: edge
+    history (``prev``) and duration episodes (``since``) both track level
+    state, not edge state.
+    """
 
     group_id: str = ""
     hits: tuple = ()
     control_hit: object = None
+    levels: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -308,6 +315,7 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
         return GroupEvaluation(group_id=group.id, hits=(), control_hit=None)
 
     hits: list = []
+    levels: dict = {}
     control_hit = None
     control_taken = False
 
@@ -315,6 +323,7 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
         if not rule.enabled:
             continue
         level_matched, snaps = rule_level_match(rule, states, thresholds)
+        levels[rule.id] = level_matched
 
         is_edge = rule.trigger == "edge"
         if is_edge:
@@ -352,4 +361,58 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
             control_hit = hit
 
     return GroupEvaluation(group_id=group.id, hits=tuple(hits),
-                           control_hit=control_hit)
+                           control_hit=control_hit, levels=levels)
+
+
+# --------------------------------------------------------------------------
+# Fire policy (runtime bookkeeping)
+# --------------------------------------------------------------------------
+
+def new_runtime_entry() -> dict:
+    """Fresh per-rule runtime bookkeeping row (persisted by the runtime)."""
+    return {
+        "last_fired": None,       # ts of the last fire (cooldown basis)
+        "fired_count": 0,         # audit counter
+        "prev": None,             # last level match (edge history)
+        "since": None,            # start ts of the current match episode
+        "fired_episode": False,   # already fired for the current episode
+    }
+
+
+def apply_fire_policy(evaluation, runtime: dict, now: float) -> list:
+    """Update bookkeeping from one group evaluation; return the hits that FIRE.
+
+    Fire = matched + qualified (duration gate, already on the hit) +
+    cooldown-expired (already on the hit) + not shadowed + not already fired
+    for the current match episode. Level rules re-arm when they stop matching
+    (``fired_episode`` resets, ``since`` clears); edge rules fire once per
+    transition because ``edge_fires`` only hits on transitions and the
+    episode re-arms on non-match. ``runtime`` maps rule_id → the row from
+    :func:`new_runtime_entry` (created on demand); rows for rules absent
+    from this evaluation are left untouched (stale ids are pruned by the
+    caller). Mutates ``runtime`` in place — the runtime persists it.
+    """
+    fires: list = []
+    for rule_id, level in evaluation.levels.items():
+        rt = runtime.get(rule_id)
+        if rt is None:
+            rt = new_runtime_entry()
+            runtime[rule_id] = rt
+        if level:
+            if rt["since"] is None:
+                rt["since"] = now          # episode starts on first sight
+        else:
+            rt["since"] = None            # episode over → re-arm
+            rt["fired_episode"] = False
+        rt["prev"] = level
+    for hit in evaluation.hits:
+        if hit.shadowed or not hit.qualified or not hit.cooldown_ok:
+            continue
+        rt = runtime.setdefault(hit.rule.id, new_runtime_entry())
+        if rt["fired_episode"]:
+            continue                      # once per episode
+        rt["fired_episode"] = True
+        rt["last_fired"] = now
+        rt["fired_count"] = int(rt.get("fired_count", 0)) + 1
+        fires.append(hit)
+    return fires
