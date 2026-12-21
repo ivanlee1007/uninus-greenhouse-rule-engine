@@ -1,0 +1,387 @@
+"""M2 executor pure core — dispatch planning, shared demand, cutoffs,
+feedback verification, exclusivity. No HA imports (flat-import convention).
+
+These tests pin the semantics the HA shell must not improvise:
+- placeholder templates resolve from the hit's condition snapshots
+- dispatch plans preserve rule action order and carry per-step gates
+- shared demand is an OR-aggregate that never auto-re-enables after a
+  restart or owner loss (water-control generalization, plan §4.4)
+- max-runtime cutoff fires only while the condition still holds
+- feedback verification never claims a stop it did not observe
+- cross-group exclusivity: one drive target, one owning group
+"""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMP = os.path.abspath(
+    os.path.join(HERE, "..", "custom_components", "uninus_greenhouse_rule_engine")
+)
+if COMP not in sys.path:
+    sys.path.insert(0, COMP)
+
+import executor
+from rules import Action, Rule, validate_rule
+from engine import RuleHit
+
+
+def make_hit(*, snapshots=(), lane="control", edge=False, edge_direction="",
+             rule=None, actionable=True, shadowed=False):
+    if rule is None:
+        rule = Rule(id="r1", name="規則一")
+    return RuleHit(
+        rule=rule, lane=lane, matched=True, edge=edge, qualified=True,
+        cooldown_ok=True, actionable=actionable, shadowed=shadowed,
+        snapshots=tuple(snapshots),
+    )
+
+
+def compare_snap(sensor="sensor.t", current=25.5, resolved=20.0,
+                 target=None, op="gt", matched=True):
+    if target is None:
+        target = {"threshold_id": "th1"}
+    return {
+        "kind": "compare", "sensor": sensor, "op": op,
+        "target_kind": "threshold", "target": target,
+        "resolved": resolved, "current": current, "matched": matched,
+    }
+
+
+# Minimal valid condition for raw rule dicts (validate_rule requires one).
+COND = {"kind": "compare", "sensor": "sensor.x", "op": "gt",
+        "target": {"value": 1}}
+
+
+class TestBuildContext(unittest.TestCase):
+    def test_primary_snapshot_maps_to_context(self):
+        hit = make_hit(snapshots=[compare_snap()])
+        ctx = executor.build_placeholder_context(
+            hit, "群組A", now_iso="2026-12-21T12:00:00+00:00",
+            unit_by_threshold={"th1": "°C"})
+        self.assertEqual(ctx["sensor"], "sensor.t")
+        self.assertEqual(ctx["value"], 25.5)
+        self.assertEqual(ctx["current"], 25.5)
+        self.assertEqual(ctx["threshold"], 20.0)
+        self.assertEqual(ctx["unit"], "°C")
+        self.assertEqual(ctx["state"], "25.5")
+        self.assertEqual(ctx["rule"], "規則一")
+        self.assertEqual(ctx["group"], "群組A")
+        self.assertEqual(ctx["time"], "2026-12-21T12:00:00+00:00")
+
+    def test_edge_direction_only_on_edge_hits(self):
+        rule = Rule(id="r2", name="邊界", trigger="edge", edge_direction="rising")
+        on = make_hit(rule=rule, edge=True, snapshots=[compare_snap()])
+        off = make_hit(rule=rule, edge=False, snapshots=[compare_snap()])
+        ctx_on = executor.build_placeholder_context(on, "g", now_iso="t")
+        ctx_off = executor.build_placeholder_context(off, "g", now_iso="t")
+        self.assertEqual(ctx_on["direction"], "rising")
+        self.assertEqual(ctx_off["direction"], "")
+
+    def test_unit_from_threshold_id_lookup(self):
+        snap = compare_snap(target={"threshold_id": "th9"})
+        hit = make_hit(snapshots=[snap])
+        ctx = executor.build_placeholder_context(
+            hit, "g", now_iso="t", unit_by_threshold={"th9": "%"})
+        self.assertEqual(ctx["unit"], "%")
+        ctx2 = executor.build_placeholder_context(hit, "g", now_iso="t")
+        self.assertEqual(ctx2["unit"], "")
+
+    def test_literal_target_has_no_unit(self):
+        snap = compare_snap(target={"value": 5}, resolved=5)
+        hit = make_hit(snapshots=[snap])
+        ctx = executor.build_placeholder_context(hit, "g", now_iso="t",
+                                                 unit_by_threshold={"x": "°C"})
+        self.assertEqual(ctx["unit"], "")
+        self.assertEqual(ctx["threshold"], 5)
+
+    def test_no_snapshots_is_defensive_empty(self):
+        hit = make_hit(snapshots=())
+        ctx = executor.build_placeholder_context(hit, "g", now_iso="t")
+        self.assertEqual(ctx["sensor"], "")
+        self.assertEqual(ctx["value"], "")
+        self.assertEqual(ctx["state"], "")
+        self.assertEqual(ctx["rule"], "規則一")
+        # every declared placeholder key is always present
+        from const import PLACEHOLDER_KEYS
+        self.assertEqual(set(ctx), set(PLACEHOLDER_KEYS))
+
+
+class TestResolvePlaceholders(unittest.TestCase):
+    def setUp(self):
+        self.ctx = {
+            "sensor": "sensor.t", "value": 25.5, "current": 25.5,
+            "threshold": 20.0, "unit": "°C", "direction": "rising",
+            "state": "25.5", "rule": "規則一", "group": "群組A", "time": "t0",
+        }
+
+    def test_embedded_substitution(self):
+        self.assertEqual(
+            executor.resolve_placeholders("{sensor} > {threshold}{unit}", self.ctx),
+            "sensor.t > 20.0°C")
+
+    def test_whole_string_preserves_type(self):
+        self.assertEqual(executor.resolve_placeholders("{value}", self.ctx), 25.5)
+        self.assertIsInstance(executor.resolve_placeholders("{value}", self.ctx), float)
+
+    def test_nested_dict_and_list(self):
+        tpl = {"a": "{sensor}", "b": ["{value}", {"c": "{group}"}], "n": 7}
+        out = executor.resolve_placeholders(tpl, self.ctx)
+        self.assertEqual(out["a"], "sensor.t")
+        self.assertEqual(out["b"][0], 25.5)
+        self.assertEqual(out["b"][1]["c"], "群組A")
+        self.assertEqual(out["n"], 7)
+
+    def test_unknown_placeholder_left_as_is(self):
+        # validation blocks unknown keys at save time; resolver stays defensive
+        self.assertEqual(executor.resolve_placeholders("{nope}", self.ctx), "{nope}")
+
+    def test_missing_context_key_becomes_empty(self):
+        self.assertEqual(executor.resolve_placeholders("[{value}]", {}), "[]")
+
+    def test_non_string_passthrough(self):
+        for v in (7, 7.5, True, None, [1, 2], {"k": 1}):
+            self.assertEqual(executor.resolve_placeholders(v, self.ctx), v)
+
+
+class TestDispatchPlan(unittest.TestCase):
+    def _rule(self, *actions):
+        return Rule(id="r1", name="規則", actions=list(actions))
+
+    def test_order_and_step_shape(self):
+        rule = self._rule(
+            Action(kind="cover_open", target="cover.a"),
+            Action(kind="service_call", service="notify.persistent",
+                   event_type="", data={"message": "{sensor}={value}"}),
+            Action(kind="fire_event", event_type="test_event",
+                   data={"v": "{value}"}),
+        )
+        hit = make_hit(rule=rule, snapshots=[compare_snap()])
+        plan = executor.build_dispatch_plan(rule, hit, "群組", now_iso="t0")
+        self.assertEqual([s["kind"] for s in plan],
+                         ["cover_open", "service_call", "fire_event"])
+        self.assertEqual([s["index"] for s in plan], [0, 1, 2])
+        step = plan[0]
+        self.assertEqual(step["target"], "cover.a")
+        self.assertEqual(step["delay_after"], 0.0)
+        self.assertEqual(step["on_failure"], "stop")
+
+    def test_service_and_event_data_resolved(self):
+        rule = self._rule(
+            Action(kind="service_call", service="notify.persistent",
+                   data={"message": "{rule} @ {time}"}),
+            Action(kind="fire_event", event_type="e", data={"n": "{value}"}),
+        )
+        hit = make_hit(rule=rule, snapshots=[compare_snap()])
+        plan = executor.build_dispatch_plan(rule, hit, "群組", now_iso="t0")
+        self.assertEqual(plan[0]["data"]["message"], "規則 @ t0")
+        self.assertEqual(plan[1]["data"]["n"], 25.5)
+
+    def test_actuation_data_not_template_resolved(self):
+        # cover_set_position carries a literal position; resolution must not
+        # touch it (only service_call/fire_event data are templates)
+        rule = self._rule(
+            Action(kind="cover_set_position", target="cover.a",
+                   data={"position": 42}))
+        hit = make_hit(rule=rule, snapshots=[compare_snap()])
+        plan = executor.build_dispatch_plan(rule, hit, "群組", now_iso="t0")
+        self.assertEqual(plan[0]["data"]["position"], 42)
+
+    def test_gates_pass_through(self):
+        rule = self._rule(
+            Action(kind="device_turn_on", target="switch.a", delay_after=2.5,
+                   on_failure="continue"))
+        hit = make_hit(rule=rule, snapshots=[compare_snap()])
+        plan = executor.build_dispatch_plan(rule, hit, "群組", now_iso="t0")
+        self.assertEqual(plan[0]["delay_after"], 2.5)
+        self.assertEqual(plan[0]["on_failure"], "continue")
+
+    def test_judgment_hit_still_plans(self):
+        # the plan builder is gate-agnostic — D5/auto_master gating happens
+        # in the shell (serialize_hit.would_execute projects it)
+        rule = self._rule(Action(kind="fire_event", event_type="e",
+                                 data={"s": "{sensor}"}))
+        hit = make_hit(rule=rule, lane="judgment",
+                       snapshots=[compare_snap()])
+        plan = executor.build_dispatch_plan(rule, hit, "群組", now_iso="t0")
+        self.assertEqual(len(plan), 1)
+
+
+class TestStepResult(unittest.TestCase):
+    def test_shape(self):
+        r = executor.step_result(0, "cover_open", "executed")
+        self.assertEqual(r, {"index": 0, "kind": "cover_open",
+                             "status": "executed", "detail": ""})
+
+    def test_failed_with_detail(self):
+        r = executor.step_result(1, "service_call", "failed", "service unknown")
+        self.assertEqual(r["status"], "failed")
+        self.assertEqual(r["detail"], "service unknown")
+
+
+class TestSharedDemand(unittest.TestCase):
+    def test_any_member_hit_turns_on(self):
+        out = executor.shared_demand_tick(
+            {"r1": True, "r2": False}, {"demand_on": False, "armed": True,
+                                        "members": []})
+        self.assertTrue(out["demand_on"])
+        self.assertEqual(sorted(out["state"]["members"]), ["r1"])
+        self.assertIn("on", [e["kind"] for e in out["events"]])
+
+    def test_stays_on_while_any_member_holds(self):
+        out = executor.shared_demand_tick(
+            {"r1": False, "r2": True}, {"demand_on": True, "armed": True,
+                                        "members": ["r1"]})
+        self.assertTrue(out["demand_on"])
+        self.assertEqual(out["state"]["members"], ["r2"])
+
+    def test_last_member_release_turns_off(self):
+        out = executor.shared_demand_tick(
+            {"r1": False}, {"demand_on": True, "armed": True, "members": ["r1"]})
+        self.assertFalse(out["demand_on"])
+        self.assertEqual(out["state"]["members"], [])
+        self.assertIn("off", [e["kind"] for e in out["events"]])
+
+    def test_restart_never_auto_reenables(self):
+        # fresh state after a restart: armed=False — member hits are tracked
+        # but the demand stays OFF until an operator re-arms it
+        out = executor.shared_demand_tick(
+            {"r1": True}, {"demand_on": False, "armed": False, "members": []})
+        self.assertFalse(out["demand_on"])
+        self.assertEqual(out["state"]["members"], ["r1"])
+        self.assertIn("suppressed", [e["kind"] for e in out["events"]])
+
+    def test_owner_loss_forces_off(self):
+        # the guarded owner (or its independent non-HA cutoff) is gone —
+        # the demand must not stay claimed
+        out = executor.shared_demand_tick(
+            {"r1": True}, {"demand_on": True, "armed": True, "members": ["r1"]},
+            owner_present=False)
+        self.assertFalse(out["demand_on"])
+        self.assertEqual(out["state"]["members"], [])
+        self.assertIn("owner_lost", [e["kind"] for e in out["events"]])
+
+    def test_rearm_resumes_aggregation(self):
+        state = {"demand_on": False, "armed": True, "members": []}
+        out = executor.shared_demand_tick({"r1": True}, state)
+        self.assertTrue(out["demand_on"])
+
+
+class TestMaxRuntime(unittest.TestCase):
+    def test_unset_never_cuts(self):
+        rule = Rule(id="r", name="n", max_runtime_seconds=None)
+        self.assertIsNone(executor.check_max_runtime(
+            rule, on_since=100.0, now=9999.0, still_holds=True))
+
+    def test_not_tracked_on_never_cuts(self):
+        rule = Rule(id="r", name="n", max_runtime_seconds=60.0)
+        self.assertIsNone(executor.check_max_runtime(
+            rule, on_since=None, now=9999.0, still_holds=True))
+
+    def test_under_limit_never_cuts(self):
+        rule = Rule(id="r", name="n", max_runtime_seconds=60.0)
+        self.assertIsNone(executor.check_max_runtime(
+            rule, on_since=100.0, now=150.0, still_holds=True))
+
+    def test_over_limit_and_still_holds_cuts(self):
+        rule = Rule(id="r", name="n", max_runtime_seconds=60.0)
+        out = executor.check_max_runtime(
+            rule, on_since=100.0, now=200.0, still_holds=True)
+        self.assertIsNotNone(out)
+        self.assertTrue(out["cutoff"])
+        self.assertEqual(out["exceeded_by"], 40.0)
+
+    def test_over_limit_but_released_does_not_cut(self):
+        # the condition no longer holds — that is a normal release, not a fault
+        rule = Rule(id="r", name="n", max_runtime_seconds=60.0)
+        self.assertIsNone(executor.check_max_runtime(
+            rule, on_since=100.0, now=200.0, still_holds=False))
+
+
+class TestFeedback(unittest.TestCase):
+    def test_observed_expected_confirms(self):
+        out = executor.feedback_check(expected="open", observed="open",
+                                      elapsed=1.0, timeout=10.0)
+        self.assertEqual(out["status"], "confirmed")
+
+    def test_pending_within_timeout(self):
+        out = executor.feedback_check(expected="open", observed=None,
+                                      elapsed=2.0, timeout=10.0)
+        self.assertEqual(out["status"], "pending")
+
+    def test_unconfirmed_after_timeout(self):
+        # never claim a stop that was not observed
+        out = executor.feedback_check(expected="open", observed=None,
+                                      elapsed=10.0, timeout=10.0)
+        self.assertEqual(out["status"], "unconfirmed")
+
+    def test_wrong_state_after_timeout_unconfirmed(self):
+        out = executor.feedback_check(expected="open", observed="closed",
+                                      elapsed=11.0, timeout=10.0)
+        self.assertEqual(out["status"], "unconfirmed")
+
+    def test_wrong_state_within_timeout_still_pending(self):
+        out = executor.feedback_check(expected="open", observed="closed",
+                                      elapsed=1.0, timeout=10.0)
+        self.assertEqual(out["status"], "pending")
+
+
+class TestExclusivity(unittest.TestCase):
+    def _group(self, gid, *rules):
+        return {"group_id": gid, "rules": list(rules)}
+
+    def test_claims_from_actuation_actions_only(self):
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "cover_open", "target": "cover.a"},
+            {"kind": "service_call", "service": "notify.persistent"},
+        ]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "device_turn_on", "target": "switch.fan"},
+        ]})
+        claims = executor.target_claims([self._group("g1", r1, r2)])
+        self.assertEqual(sorted(claims), ["cover.a", "switch.fan"])
+        self.assertEqual(claims["cover.a"], [("g1", "r1", "cover_open")])
+
+    def test_same_group_two_rules_no_conflict(self):
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "cover_open", "target": "cover.a"}]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "cover_close", "target": "cover.a"}]})
+        claims = executor.target_claims([self._group("g1", r1, r2)])
+        self.assertEqual(executor.find_claim_conflicts(claims), [])
+
+    def test_cross_group_conflict_detected(self):
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "cover_open", "target": "cover.a"}]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "cover_open", "target": "cover.a"}]})
+        claims = executor.target_claims([self._group("g1", r1),
+                                         self._group("g2", r2)])
+        conflicts = executor.find_claim_conflicts(claims)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["entity"], "cover.a")
+        self.assertEqual(conflicts[0]["groups"], ["g1", "g2"])
+
+    def test_shared_demand_target_claims(self):
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "shared_demand_on", "target": "switch.alarm"}]})
+        claims = executor.target_claims([self._group("g1", r1)])
+        self.assertIn("switch.alarm", claims)
+
+    def test_invalid_rules_skipped_not_raised(self):
+        # fault reporting is the caller's job (structural_faults); claim
+        # collection must not explode on a malformed rule
+        claims = executor.target_claims(
+            [self._group("g1", {"id": "bad"}, object())])
+        self.assertEqual(claims, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

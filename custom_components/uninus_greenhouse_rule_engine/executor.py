@@ -1,0 +1,301 @@
+"""M2 executor pure core — the semantics the HA shell must not improvise.
+
+Everything here is pure (no HA imports): dispatch planning with placeholder
+resolution, per-step result shapes, the shared-demand OR-aggregate that
+never auto-re-enables after a restart or owner loss (water-control
+generalization), max-runtime cutoff eligibility, feedback verification
+(never claims a stop that was not observed), and cross-group exclusivity
+claims. The HA-coupled shell (runtime.py) owns the actual service calls,
+timers and persistence — this module owns the decisions.
+"""
+from __future__ import annotations
+
+from const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
+from rules import validate_rule
+
+# Action kinds whose ``data`` is a placeholder template. Every other kind
+# carries literal payloads (e.g. cover_set_position's position) and must
+# never be template-resolved.
+_TEMPLATE_KINDS = ("service_call", "fire_event")
+
+
+# --------------------------------------------------------------------------
+# Placeholder resolution (nutrient-tank action_data pattern, generalized)
+# --------------------------------------------------------------------------
+
+def build_placeholder_context(hit, group_name, *, now_iso,
+                              unit_by_threshold=None) -> dict:
+    """Map one hit + its group context onto every declared placeholder key.
+
+    The primary reference is the hit's FIRST condition snapshot (the
+    triggering condition): its sensor is ``{sensor}``, its live reading is
+    ``{value}``/``{current}``/``{state}``, its resolved threshold is
+    ``{threshold}`` and ``{unit}`` (looked up by the snapshot's threshold
+    id). Edge hits contribute ``{direction}``. A hit without snapshots
+    yields empty strings — resolution never raises.
+    """
+    snap = hit.snapshots[0] if hit.snapshots else {}
+    current = snap.get("current")
+    resolved = snap.get("resolved")
+    threshold_id = ""
+    target = snap.get("target")
+    if isinstance(target, dict):
+        threshold_id = str(target.get("threshold_id") or "")
+    unit = ""
+    if threshold_id and unit_by_threshold:
+        unit = str(unit_by_threshold.get(threshold_id) or "")
+    rule = hit.rule
+    direction = rule.edge_direction if getattr(hit, "edge", False) else ""
+    return {
+        "sensor": str(snap.get("sensor") or ""),
+        "value": "" if current is None else current,
+        "current": "" if current is None else current,
+        "threshold": "" if resolved is None else resolved,
+        "unit": unit,
+        "direction": direction,
+        "state": "" if current is None else str(current),
+        "rule": rule.name,
+        "group": str(group_name or ""),
+        "time": str(now_iso or ""),
+    }
+
+
+def resolve_placeholders(value, context):
+    """Recursively resolve ``{key}`` templates inside ``value``.
+
+    A string that IS exactly one placeholder keeps the raw context value
+    (type preserved — services that expect numbers get numbers); embedded
+    placeholders substitute as strings. Unknown keys (blocked at validation
+    time) and non-string values pass through untouched.
+    """
+    if isinstance(value, str):
+        whole = PLACEHOLDER_RE.fullmatch(value)
+        if whole:
+            key = whole.group(1)
+            if key not in PLACEHOLDER_KEYS:
+                return value
+            return context.get(key, "")
+
+        def _sub(match):
+            key = match.group(1)
+            if key not in PLACEHOLDER_KEYS:
+                return match.group(0)
+            raw = context.get(key, "")
+            return "" if raw is None else str(raw)
+
+        return PLACEHOLDER_RE.sub(_sub, value)
+    if isinstance(value, dict):
+        return {k: resolve_placeholders(v, context) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [resolve_placeholders(v, context) for v in value]
+    return value
+
+
+def resolve_action_data(action, context) -> dict:
+    """The placeholder-resolved data payload of a template action."""
+    data = getattr(action, "data", None) or {}
+    return resolve_placeholders(data, context)
+
+
+# --------------------------------------------------------------------------
+# Dispatch planning
+# --------------------------------------------------------------------------
+
+def build_dispatch_plan(rule, hit, group_name, *, now_iso,
+                        unit_by_threshold=None) -> list:
+    """One hit → the ordered execution steps of its rule's action sequence.
+
+    Order is preserved exactly (the control-lane firewall already picked
+    the winner; the sequence runs top to bottom). Only ``service_call`` /
+    ``fire_event`` data are template-resolved; every other kind keeps its
+    literal payload. Gates (``delay_after`` / ``on_failure``) ride along
+    per step. The plan builder is gate-agnostic: D5 / auto_master gating
+    is projected by ``serialize_hit``'s ``would_execute`` and enforced in
+    the shell — a judgment-lane hit still produces a plan.
+    """
+    context = build_placeholder_context(
+        hit, group_name, now_iso=now_iso, unit_by_threshold=unit_by_threshold)
+    steps = []
+    for index, action in enumerate(rule.actions):
+        if action.kind in _TEMPLATE_KINDS:
+            data = resolve_action_data(action, context)
+        else:
+            data = dict(action.data) if isinstance(action.data, dict) else {}
+        steps.append({
+            "index": index,
+            "kind": action.kind,
+            "target": action.target,
+            "service": action.service,
+            "event_type": action.event_type,
+            "data": data,
+            "delay_after": action.delay_after,
+            "on_failure": action.on_failure,
+        })
+    return steps
+
+
+def step_result(index, kind, status, detail="") -> dict:
+    """One dispatched step's outcome record — a dispatch RESULT, not an
+    intent (M8 wrapper pattern). ``status`` ∈ executed / failed / skipped."""
+    return {"index": index, "kind": kind, "status": status, "detail": detail}
+
+
+# --------------------------------------------------------------------------
+# Shared demand output (water-control alarm-group generalization)
+# --------------------------------------------------------------------------
+
+def shared_demand_tick(member_hits, state, *, owner_present=True) -> dict:
+    """Pure OR-aggregate over a shared demand's member rules.
+
+    ``member_hits`` maps rule_id → whether that member currently holds the
+    demand. ``state`` is the persisted aggregate ``{"demand_on", "armed",
+    "members"}``. Semantics (plan §4.4):
+
+    - any member holding → demand ON; the last member releasing → OFF.
+    - ``owner_present=False`` (the guarded owner or its independent
+      non-HA cutoff is gone) → forced OFF; the demand never stays claimed
+      by a rule set that lost its owner.
+    - ``armed=False`` (fresh state after a restart, or an operator turned
+      it off) → member hits are TRACKED but the demand stays OFF and a
+      ``suppressed`` event fires once — it never auto-re-enables. Only an
+      explicit re-arm (shell/WS) resumes aggregation.
+    """
+    hits = {str(rid): bool(on) for rid, on in (member_hits or {}).items()}
+    prev = state or {}
+    prev_on = bool(prev.get("demand_on"))
+    armed = bool(prev.get("armed"))
+    events = []
+
+    if not owner_present:
+        if prev_on:
+            events.append({"kind": "owner_lost"})
+        return {
+            "demand_on": False,
+            "state": {"demand_on": False, "armed": armed, "members": []},
+            "events": events,
+        }
+
+    active = sorted(rid for rid, on in hits.items() if on)
+
+    if not armed:
+        already_reported = bool(prev.get("suppressed_reported"))
+        if active and not already_reported:
+            events.append({"kind": "suppressed", "members": active})
+        return {
+            "demand_on": False,
+            "state": {
+                "demand_on": False,
+                "armed": False,
+                "members": active,
+                "suppressed_reported": bool(active),
+            },
+            "events": events,
+        }
+
+    demand_on = bool(active)
+    if demand_on and not prev_on:
+        events.append({"kind": "on", "members": active})
+    elif not demand_on and prev_on:
+        events.append({"kind": "off", "members": active})
+    return {
+        "demand_on": demand_on,
+        "state": {"demand_on": demand_on, "armed": True, "members": active},
+        "events": events,
+    }
+
+
+# --------------------------------------------------------------------------
+# Max-runtime cutoff (water-control cutoff generalization)
+# --------------------------------------------------------------------------
+
+def check_max_runtime(rule, *, on_since, now, still_holds) -> dict | None:
+    """Cutoff decision for one control rule's continuously-on target.
+
+    ``None`` when the rule declares no ``max_runtime_seconds``, the target
+    is not tracked as on (``on_since is None``), the limit has not elapsed,
+    or the driving condition no longer holds (that is a normal release,
+    not a fault). Otherwise the cutoff verdict with the overshoot.
+    """
+    limit = getattr(rule, "max_runtime_seconds", None)
+    if limit is None or on_since is None or not still_holds:
+        return None
+    elapsed = float(now) - float(on_since)
+    limit = float(limit)
+    if elapsed < limit:
+        return None
+    return {
+        "cutoff": True,
+        "exceeded_by": elapsed - limit,
+        "elapsed": elapsed,
+        "limit": limit,
+    }
+
+
+# --------------------------------------------------------------------------
+# Feedback verification (water-control / fan semantics)
+# --------------------------------------------------------------------------
+
+def feedback_check(*, expected, observed, elapsed, timeout) -> dict:
+    """One feedback observation for a dispatched actuation.
+
+    ``confirmed`` only when the target actually reported the expected
+    state. Within the timeout without the expected state: ``pending``.
+    After the timeout without it: ``unconfirmed`` — the ONLY negative
+    terminal. The engine never claims a stop it did not observe; callers
+    record ``on_unconfirmed`` / ``off_unconfirmed`` instead.
+    """
+    if observed is not None and observed == expected:
+        return {"status": "confirmed", "observed": observed}
+    if elapsed >= timeout:
+        return {"status": "unconfirmed", "observed": observed}
+    return {"status": "pending", "observed": observed}
+
+
+# --------------------------------------------------------------------------
+# Cross-group exclusivity (fan-style single ownership, plan §4.6)
+# --------------------------------------------------------------------------
+
+def target_claims(groups) -> dict:
+    """entity_id → [(group_id, rule_id, action_kind)] for every actuation
+    target declared across the given groups.
+
+    Accepts GroupState objects, plain dicts, Rule objects or raw rule
+    dicts (``validate_rule`` passes Rule instances through). Malformed
+    rules are skipped, not raised — fault reporting belongs to
+    ``structural_faults``; claim collection must never explode on them.
+    """
+    claims: dict = {}
+    for gs in groups or []:
+        if isinstance(gs, dict):
+            group_id = str(gs.get("group_id") or "")
+            raw_rules = gs.get("rules") or []
+        else:
+            group_id = str(getattr(gs, "group_id", "") or "")
+            raw_rules = getattr(gs, "rules", None) or []
+        for raw in raw_rules:
+            try:
+                rule = validate_rule(raw)
+            except (ValueError, TypeError):
+                continue
+            for action in rule.actions:
+                if action.kind in ACTUATION_KINDS and action.target:
+                    claims.setdefault(action.target, []).append(
+                        (group_id, rule.id, action.kind))
+    return claims
+
+
+def find_claim_conflicts(claims) -> list:
+    """Targets claimed by MORE THAN ONE group. Two rules of the SAME group
+    sharing a target is fine — the control lane's first-match firewall
+    resolves them in order."""
+    conflicts = []
+    for entity in sorted(claims):
+        entries = claims[entity]
+        group_ids = sorted({str(entry[0]) for entry in entries})
+        if len(group_ids) > 1:
+            conflicts.append({
+                "entity": entity,
+                "groups": group_ids,
+                "claims": [list(entry) for entry in entries],
+            })
+    return conflicts

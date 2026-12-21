@@ -8,7 +8,7 @@ COMP = os.path.abspath(
     os.path.join(HERE, "..", "custom_components", "uninus_greenhouse_rule_engine")
 )
 
-MODULES = ["const.py", "rules.py", "engine.py", "m8_import.py"]
+MODULES = ["const.py", "rules.py", "engine.py", "m8_import.py", "executor.py"]
 HA_IMPORT = re.compile(r"^\s*(?:from|import)\s+homeassistant\b", re.M)
 
 
