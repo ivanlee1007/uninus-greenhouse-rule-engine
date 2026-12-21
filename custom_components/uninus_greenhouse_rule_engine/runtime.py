@@ -891,9 +891,16 @@ class RuleRuntime:
             if key not in desired:
                 mapping.pop(key)
                 if ent.hass is not None:
+                    # Entity.async_remove is a coroutine (final API) — a bare
+                    # call would only create an un-awaited coroutine and the
+                    # entity would never be removed. _reconcile_map only runs
+                    # on the event loop (all callers are @callback/async), so
+                    # fire-and-forget it as a loop task.
+                    coro = ent.async_remove()
                     try:
-                        ent.async_remove()
+                        self._hass.async_create_task(coro)
                     except Exception:  # noqa: BLE001 — registry races survive
+                        coro.close()
                         _LOGGER.debug("Could not remove stale %s %s", label, key)
             elif (
                 ent.hass is None
