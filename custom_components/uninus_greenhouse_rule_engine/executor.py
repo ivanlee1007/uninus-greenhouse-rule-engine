@@ -299,3 +299,66 @@ def find_claim_conflicts(claims) -> list:
                 "claims": [list(entry) for entry in entries],
             })
     return conflicts
+
+
+# --------------------------------------------------------------------------
+# HA service mapping (pure — the shell owns the actual calls)
+# --------------------------------------------------------------------------
+
+_FEEDBACK_STATES = {
+    "cover_open": "open",
+    "cover_close": "closed",
+    "device_turn_on": "on",
+    "device_turn_off": "off",
+    "shared_demand_on": "on",
+    "shared_demand_off": "off",
+}
+
+
+def service_call_for(action):
+    """Map one action to an ``(domain, service, data)`` HA service call.
+
+    ``None`` means the action is not a service call — ``fire_event`` rides
+    the bus instead. ``service_call`` splits its ``domain.name``; every
+    other kind maps to its canonical HA service against the action target.
+    """
+    kind = action.kind
+    target = action.target
+    if kind == "cover_open":
+        return ("cover", "open_cover", {"entity_id": target})
+    if kind == "cover_close":
+        return ("cover", "close_cover", {"entity_id": target})
+    if kind == "cover_stop":
+        return ("cover", "stop_cover", {"entity_id": target})
+    if kind == "cover_set_position":
+        return ("cover", "set_cover_position",
+                {"entity_id": target,
+                 "position": (action.data or {}).get("position")})
+    if kind in ("device_turn_on", "shared_demand_on"):
+        return ("homeassistant", "turn_on", {"entity_id": target})
+    if kind in ("device_turn_off", "shared_demand_off"):
+        return ("homeassistant", "turn_off", {"entity_id": target})
+    if kind == "device_toggle":
+        return ("homeassistant", "toggle", {"entity_id": target})
+    if kind == "service_call":
+        domain, _, name = str(action.service).partition(".")
+        return (domain, name, dict(action.data or {}))
+    return None
+
+
+def expected_feedback_state(kind):
+    """The state an actuation target must report for the dispatch to count
+    as confirmed — ``None`` for kinds without deterministic feedback
+    (stop / toggle / position / service / event)."""
+    return _FEEDBACK_STATES.get(kind)
+
+
+def cutoff_call_for(action):
+    """The reverse/stop command a max-runtime cutoff dispatches for an
+    ON-kind action — ``None`` when the action has no cutoff semantics
+    (OFF kinds, stop, toggle, position, service, event)."""
+    if action.kind == "cover_open":
+        return ("cover", "stop_cover", {"entity_id": action.target})
+    if action.kind in ("device_turn_on", "shared_demand_on"):
+        return ("homeassistant", "turn_off", {"entity_id": action.target})
+    return None

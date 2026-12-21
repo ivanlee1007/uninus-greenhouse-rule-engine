@@ -383,5 +383,113 @@ class TestExclusivity(unittest.TestCase):
         self.assertEqual(claims, {})
 
 
+class TestOnOffKindClassification(unittest.TestCase):
+    def test_membership(self):
+        from const import ON_KINDS, OFF_KINDS, ACTUATION_KINDS
+        self.assertEqual(set(ON_KINDS),
+                         {"cover_open", "device_turn_on", "shared_demand_on"})
+        self.assertEqual(set(OFF_KINDS),
+                         {"cover_close", "device_turn_off", "shared_demand_off"})
+        # every ON/OFF kind is an actuation kind
+        self.assertTrue(set(ON_KINDS) | set(OFF_KINDS) <= set(ACTUATION_KINDS))
+
+
+class TestServiceMapping(unittest.TestCase):
+    def test_cover_kinds(self):
+        from executor import service_call_for
+        self.assertEqual(
+            service_call_for(Action(kind="cover_open", target="cover.a")),
+            ("cover", "open_cover", {"entity_id": "cover.a"}))
+        self.assertEqual(
+            service_call_for(Action(kind="cover_close", target="cover.a")),
+            ("cover", "close_cover", {"entity_id": "cover.a"}))
+        self.assertEqual(
+            service_call_for(Action(kind="cover_stop", target="cover.a")),
+            ("cover", "stop_cover", {"entity_id": "cover.a"}))
+
+    def test_set_position_carries_position(self):
+        from executor import service_call_for
+        a = Action(kind="cover_set_position", target="cover.a",
+                   data={"position": 42})
+        self.assertEqual(
+            service_call_for(a),
+            ("cover", "set_cover_position",
+             {"entity_id": "cover.a", "position": 42}))
+
+    def test_device_kinds(self):
+        from executor import service_call_for
+        self.assertEqual(
+            service_call_for(Action(kind="device_turn_on", target="switch.a")),
+            ("homeassistant", "turn_on", {"entity_id": "switch.a"}))
+        self.assertEqual(
+            service_call_for(Action(kind="device_turn_off", target="switch.a")),
+            ("homeassistant", "turn_off", {"entity_id": "switch.a"}))
+        self.assertEqual(
+            service_call_for(Action(kind="device_toggle", target="switch.a")),
+            ("homeassistant", "toggle", {"entity_id": "switch.a"}))
+
+    def test_shared_demand_maps_to_target_switch(self):
+        from executor import service_call_for
+        self.assertEqual(
+            service_call_for(Action(kind="shared_demand_on",
+                                    target="switch.alarm")),
+            ("homeassistant", "turn_on", {"entity_id": "switch.alarm"}))
+        self.assertEqual(
+            service_call_for(Action(kind="shared_demand_off",
+                                    target="switch.alarm")),
+            ("homeassistant", "turn_off", {"entity_id": "switch.alarm"}))
+
+    def test_service_call_splits_domain(self):
+        from executor import service_call_for
+        a = Action(kind="service_call", service="notify.persistent",
+                   data={"message": "hi"})
+        self.assertEqual(service_call_for(a),
+                         ("notify", "persistent", {"message": "hi"}))
+
+    def test_fire_event_is_not_a_service(self):
+        from executor import service_call_for
+        a = Action(kind="fire_event", event_type="test_event", data={"a": 1})
+        self.assertIsNone(service_call_for(a))
+
+
+class TestFeedbackStates(unittest.TestCase):
+    def test_deterministic_kinds(self):
+        from executor import expected_feedback_state
+        self.assertEqual(expected_feedback_state("cover_open"), "open")
+        self.assertEqual(expected_feedback_state("cover_close"), "closed")
+        self.assertEqual(expected_feedback_state("device_turn_on"), "on")
+        self.assertEqual(expected_feedback_state("device_turn_off"), "off")
+        self.assertEqual(expected_feedback_state("shared_demand_on"), "on")
+        self.assertEqual(expected_feedback_state("shared_demand_off"), "off")
+
+    def test_non_deterministic_kinds_skip_feedback(self):
+        from executor import expected_feedback_state
+        for kind in ("cover_stop", "cover_set_position", "device_toggle",
+                     "service_call", "fire_event"):
+            self.assertIsNone(expected_feedback_state(kind))
+
+
+class TestCutoffCall(unittest.TestCase):
+    def test_on_kinds_get_reverse_commands(self):
+        from executor import cutoff_call_for
+        self.assertEqual(
+            cutoff_call_for(Action(kind="cover_open", target="cover.a")),
+            ("cover", "stop_cover", {"entity_id": "cover.a"}))
+        self.assertEqual(
+            cutoff_call_for(Action(kind="device_turn_on", target="switch.a")),
+            ("homeassistant", "turn_off", {"entity_id": "switch.a"}))
+        self.assertEqual(
+            cutoff_call_for(Action(kind="shared_demand_on",
+                                   target="switch.alarm")),
+            ("homeassistant", "turn_off", {"entity_id": "switch.alarm"}))
+
+    def test_off_kinds_have_no_cutoff(self):
+        from executor import cutoff_call_for
+        self.assertIsNone(
+            cutoff_call_for(Action(kind="cover_close", target="cover.a")))
+        self.assertIsNone(
+            cutoff_call_for(Action(kind="device_turn_off", target="switch.a")))
+
+
 if __name__ == "__main__":
     unittest.main()

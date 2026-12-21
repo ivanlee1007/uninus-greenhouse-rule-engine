@@ -79,6 +79,7 @@ from .engine_runtime import (
     suppressed_hits,
 )
 from .engine_store import EngineFile, EngineStore, GroupState, append_record
+from .ha_executor import EntryExecutor
 from .m8_import import M8Import, normalize_m8
 from .rules import (
     parse_engine,
@@ -98,8 +99,9 @@ _LOGGER = logging.getLogger(__name__)
 SEMANTICS = (
     "dual-lane: control lane is a first-match firewall (one winner per pass, "
     "later control matches are shadowed); judgment lane evaluates every rule; "
-    "fires are episode- and cooldown-gated; M1 records and announces only — "
-    "no device is driven until M2 (behind the D5 switch)"
+    "fires are episode- and cooldown-gated; M2 dispatches action sequences "
+    "behind the D5 switch + group auto_master, verifies feedback and cuts "
+    "over-long runs (max-runtime)"
 )
 
 
@@ -147,6 +149,9 @@ class RuleRuntime:
         self._entry_data.setdefault("group_entities", {})
         self._entry_data.setdefault("fault_entities", {})
         self._entry_data.setdefault("threshold_entities", {})
+        # M2 executor shell — dispatch/feedback/cutoffs; every decision
+        # lives in the pure executor core, this is the thin HA side.
+        self._executor = EntryExecutor(self)
 
     # ----------------------------------------------------------- properties
     @property
@@ -190,6 +195,14 @@ class RuleRuntime:
         item = self.threshold_item(threshold_id)
         return item.value if item is not None else None
 
+    def unit_by_threshold(self) -> dict:
+        """threshold_id → unit — placeholder ``{unit}`` resolution for M2
+        dispatch (service_call / fire_event data templates)."""
+        return {
+            item.id: str(getattr(item, "unit", "") or "")
+            for item in self._file.thresholds
+        }
+
     def referenced_entities(self) -> set:
         """Every entity the shell watches: condition sensors + entity targets
         of all groups, plus every threshold surface that carries an entity id
@@ -213,9 +226,11 @@ class RuleRuntime:
         self.evaluate(execute=False)
 
     def async_stop(self) -> None:
-        """Cancel subscriptions/timers (persistence is flushed separately)."""
+        """Cancel subscriptions/timers and in-flight dispatch tasks
+        (persistence is flushed separately)."""
         self._running = False
         self._stop_tracking()
+        self._executor.async_shutdown()
 
     async def async_flush(self) -> None:
         """Persist the current file NOW (M4 lesson: flush before dropping
@@ -282,14 +297,23 @@ class RuleRuntime:
         return passes
 
     def _record_fire(self, group, hit, now: float) -> None:
-        """One fire → ring-buffer record + bus event (M8 parity: the audit
-        trail is not gated by D5; only device actuation is, and that is M2)."""
+        """One fire → ring-buffer record + bus event + (M2) background
+        dispatch of the rule's action sequence.
+
+        The audit trail is not gated by D5; device actuation is — encoded
+        in fire membership itself (control-lane hits only fire when D5 and
+        the group's auto_master are on; judgment-lane hits fire always and
+        carry no actuation kinds), matching serialize_hit's would_execute
+        projection. The record's action entries start as ``record-only``
+        placeholders and are replaced live by the dispatch task.
+        """
         row = self._file.runtime.get(hit.rule.id) or {}
         record = build_record(group, hit, now, row)
         append_record(self._file.records, record)
         self._hass.bus.async_fire(
             EVENT_RULE_FIRED, {"entry_id": self._entry.entry_id, **record}
         )
+        self._executor.schedule_hit(group, hit, record, now)
 
     def _record_suppressed(self, group, hit, now: float) -> None:
         """A cooldown-blocked hit that WOULD have had a side effect → audit
@@ -339,7 +363,8 @@ class RuleRuntime:
         # everything (missed events, duration/cooldown elapse), and keep
         # threshold entity bindings in sync with the registry.
         self._reap_dead_entities()
-        self.evaluate(execute=True)
+        passes = self.evaluate(execute=True)
+        self._executor.schedule_cutoff_check(passes, time.time())
         self._reconcile_threshold_entity_ids()
         self._schedule_tick()
 

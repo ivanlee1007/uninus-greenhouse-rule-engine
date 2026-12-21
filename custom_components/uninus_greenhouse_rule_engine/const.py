@@ -36,6 +36,11 @@ ACTUATION_KINDS = (
     "device_turn_on", "device_turn_off", "device_toggle",
     "shared_demand_on", "shared_demand_off",
 )
+# Actuation kinds that leave a target running ("on") vs. the ones that end
+# a run — max-runtime tracking keys off these (the engine only cuts runs
+# IT started; an observed stable OFF state also ends the tracking).
+ON_KINDS = ("cover_open", "device_turn_on", "shared_demand_on")
+OFF_KINDS = ("cover_close", "device_turn_off", "shared_demand_off")
 ON_FAILURE_MODES = ("stop", "continue")
 SOURCE_LOSS_POLICIES = ("hold", "stop", "alarm")
 
@@ -73,12 +78,19 @@ CONF_ACTUATION_ENABLED = "actuation_enabled"
 # Bus event fired for every rule fire (M8 parity: the audit trail is not
 # gated by D5 — only device actuation is, and that lands in M2).
 EVENT_RULE_FIRED = f"{DOMAIN}_rule_fired"
+# A max-runtime cutoff fired (plan §4.4): the engine cut a run it started.
+# Carries the same record shape as EVENT_RULE_FIRED plus a "cutoff" verdict.
+EVENT_RULE_CUTOFF = f"{DOMAIN}_rule_cutoff"
 # Convergence tick: re-evaluate every enabled group — covers missed state
 # events and duration/cooldown elapse between events (15 s granularity for
 # M1; precise deadline scheduling can land with M2 feedback verification).
 CONVERGENCE_TICK_SECONDS = 15
 # Debounce for fire-driven persistence (bursts coalesce into one write).
 SAVE_DEBOUNCE_SECONDS = 10.0
+# Feedback confirmation window for dispatched actuations (plan §4.4): the
+# target must report the expected state within this window or the record
+# says unconfirmed — the engine never claims a stop it did not observe.
+FEEDBACK_TIMEOUT_SECONDS = 15.0
 # Deferred entity refresh after a rebuild: freshly added entities are not
 # hass-ready yet (v0.4.1 lesson — an immediate write would be skipped).
 REBUILD_REFRESH_DELAY = 1.5
