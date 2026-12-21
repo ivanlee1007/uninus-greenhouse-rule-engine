@@ -36,6 +36,10 @@ ACTUATION_KINDS = (
     "device_turn_on", "device_turn_off", "device_toggle",
     "shared_demand_on", "shared_demand_off",
 )
+# Shared-demand kinds are multi-group BY DESIGN (M2-E aggregation; M4-D
+# irrigation zones sharing one pump) — exempt from the one-target-one-group
+# exclusivity gate that device/cover kinds are subject to.
+SHARED_DEMAND_KINDS = ("shared_demand_on", "shared_demand_off")
 # Actuation kinds that leave a target running ("on") vs. the ones that end
 # a run — max-runtime tracking keys off these (the engine only cuts runs
 # IT started; an observed stable OFF state also ends the tracking).

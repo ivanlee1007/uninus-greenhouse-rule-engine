@@ -16,8 +16,8 @@
 |---|---|---|---|
 | M4-A | 風扇 `uninus-greenhouse-fan` | 語義驗證✓、規則集✓、parity ✓（7/7） | 無 |
 | M4-B | 水質 `uninus-nutrient-tank` | 語義驗證✓、edge 配對確認✓、規則集✓、parity ✓（7/7） | 無（佔位符差異需文件化） |
-| M4-C | 遮陰 `uninus-greenhouse-causal-card` | 語義驗證✓（純卡片、執行在外部 automation） | 無（duration 需從外部 automation 提取） |
-| M4-D | 補水 `uninus-water-control` | 語義驗證✓（含邊界關鍵發現） | **需要**：獨佔閘放行 shared_demand 跨群組聲明 |
+| M4-C | 遮陰 `uninus-greenhouse-causal-card` | **暫緩**——遮陰正式主機在另一臺獨立機器（非 .222/.223、無法存取），時間參數俟使用者提供 | 無（duration 由使用者提供） |
+| M4-D | 補水 `uninus-water-control` | 語義驗證✓（含邊界關鍵發現）、**引擎改動✓**（shared_demand 跨群組豁免、266 測試綠）、規則集／parity 待跑 | 已完成——獨佔閘放行 shared_demand 跨群組聲明 |
 
 ## 關鍵驗證結論（對照原始碼，2026-12-22）
 

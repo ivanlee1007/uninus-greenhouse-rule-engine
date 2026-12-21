@@ -20,7 +20,8 @@ try:  # package import (runtime)
         DEFAULT_STEP, EDGE_DIRECTIONS, ENGINE_FORMAT, ENGINE_VERSION,
         ENTITY_RE, EVENT_TYPE_RE, MAX_CONDITION_DEPTH, ON_FAILURE_MODES,
         PLACEHOLDER_KEYS, PLACEHOLDER_RE, RULE_LOGIC, RULE_OPS, SERVICE_RE,
-        SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS, WIDE_MAX, WIDE_MIN,
+        SHARED_DEMAND_KINDS, SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS,
+        WIDE_MAX, WIDE_MIN,
     )
 except ImportError:  # flat import — unit tests add the component dir
     from const import (
@@ -29,7 +30,8 @@ except ImportError:  # flat import — unit tests add the component dir
         DEFAULT_STEP, EDGE_DIRECTIONS, ENGINE_FORMAT, ENGINE_VERSION,
         ENTITY_RE, EVENT_TYPE_RE, MAX_CONDITION_DEPTH, ON_FAILURE_MODES,
         PLACEHOLDER_KEYS, PLACEHOLDER_RE, RULE_LOGIC, RULE_OPS, SERVICE_RE,
-        SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS, WIDE_MAX, WIDE_MIN,
+        SHARED_DEMAND_KINDS, SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS,
+        WIDE_MAX, WIDE_MIN,
     )
 
 
@@ -453,6 +455,8 @@ def validate_engine(groups, thresholds) -> None:
                 raise ValueError(f"duplicate rule id {rule.id}")
             rule_ids.add(rule.id)
             for action in rule.actions:
+                if action.kind in SHARED_DEMAND_KINDS:
+                    continue  # shared demand is multi-group by design (M2-E/M4-D)
                 if action.kind in ACTUATION_KINDS and action.target:
                     owner = target_owner.get(action.target)
                     if owner is not None and owner != group.id:

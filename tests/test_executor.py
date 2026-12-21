@@ -375,6 +375,42 @@ class TestExclusivity(unittest.TestCase):
         claims = executor.target_claims([self._group("g1", r1)])
         self.assertIn("switch.alarm", claims)
 
+    def test_shared_demand_cross_group_no_conflict(self):
+        # M4-D: a shared_demand target claimed by several groups is the
+        # M2-E aggregation, not an exclusivity conflict.
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "shared_demand_on", "target": "switch.pump"}]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "shared_demand_on", "target": "switch.pump"}]})
+        claims = executor.target_claims([self._group("g1", r1),
+                                         self._group("g2", r2)])
+        self.assertEqual(executor.find_claim_conflicts(claims), [])
+
+    def test_find_save_conflicts_shared_demand_cross_group_ok(self):
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "shared_demand_on", "target": "switch.pump"}]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "shared_demand_on", "target": "switch.pump"}]})
+        conflicts = executor.find_save_conflicts(self._group("g1", r1),
+                                                 [self._group("g2", r2)])
+        self.assertEqual(conflicts, [])
+
+    def test_find_save_conflicts_device_cross_group_conflict(self):
+        # device/cover targets stay exclusive across groups (regression guard)
+        r1 = validate_rule({"id": "r1", "name": "a", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "device_turn_on", "target": "switch.fan"}]})
+        r2 = validate_rule({"id": "r2", "name": "b", "conditions": {"logic": "all", "children": [COND]},
+                            "actions": [
+            {"kind": "device_turn_on", "target": "switch.fan"}]})
+        conflicts = executor.find_save_conflicts(self._group("g1", r1),
+                                                 [self._group("g2", r2)])
+        self.assertEqual(len(conflicts), 1)
+
     def test_invalid_rules_skipped_not_raised(self):
         # fault reporting is the caller's job (structural_faults); claim
         # collection must not explode on a malformed rule

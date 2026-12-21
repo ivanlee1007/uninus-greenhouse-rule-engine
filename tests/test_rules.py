@@ -413,6 +413,16 @@ class TestValidateEngine(unittest.TestCase):
         gb = validate_group({"id": "gb", "name": "B", "rules": [rule_raw(actions=[ev])]})
         validate_engine([ga, gb], [])  # same event type across groups is fine
 
+    def test_shared_demand_target_not_exclusive_across_groups(self):
+        # M4-D: shared_demand targets are multi-group by design (M2-E
+        # aggregation; e.g. irrigation zones sharing one pump). Device and
+        # cover targets stay exclusive (test_actuation_target_exclusive).
+        def sd_group(gid, name):
+            return validate_group({"id": gid, "name": name, "rules": [
+                rule_raw(actions=[act_raw(kind="shared_demand_on",
+                                          target="switch.pump")])]})
+        validate_engine([sd_group("ga", "A"), sd_group("gb", "B")], [])
+
 
 class TestSerialization(unittest.TestCase):
     def _sample(self):

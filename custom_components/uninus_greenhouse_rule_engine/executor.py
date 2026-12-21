@@ -11,10 +11,12 @@ timers and persistence — this module owns the decisions.
 from __future__ import annotations
 
 try:  # package import (runtime)
-    from .const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
+    from .const import (ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE,
+                        SHARED_DEMAND_KINDS)
     from .rules import validate_rule
 except ImportError:  # flat import — unit tests add the component dir
-    from const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
+    from const import (ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE,
+                       SHARED_DEMAND_KINDS)
     from rules import validate_rule
 
 # Action kinds whose ``data`` is a placeholder template. Every other kind
@@ -398,10 +400,27 @@ def target_claims(groups) -> dict:
     return claims
 
 
+def _exclusive_claims(claims):
+    """Device/cover claims only — drop shared_demand_on/off entries.
+
+    A shared-demand target is multi-group by design (M2-E aggregation,
+    M4-D irrigation), so it is never an exclusivity conflict; device and
+    cover targets keep the one-target-one-group rule.
+    """
+    out = {}
+    for target, entries in claims.items():
+        device = [e for e in entries if e[2] not in SHARED_DEMAND_KINDS]
+        if device:
+            out[target] = device
+    return out
+
+
 def find_claim_conflicts(claims) -> list:
     """Targets claimed by MORE THAN ONE group. Two rules of the SAME group
     sharing a target is fine — the control lane's first-match firewall
-    resolves them in order."""
+    resolves them in order. shared_demand targets are exempt (multi-group
+    by design — M2-E aggregation / M4-D irrigation)."""
+    claims = _exclusive_claims(claims)
     conflicts = []
     for entity in sorted(claims):
         entries = claims[entity]
@@ -498,17 +517,18 @@ def find_save_conflicts(incoming, existing_groups) -> list:
     validated RuleGroup, a stored GroupState, or a ``{group_id, rules}``
     probe. The incoming group's own id is skipped: an upsert never
     conflicts with itself, and same-group duplicates are resolved by the
-    control lane's first-match firewall. Returns the conflict list
-    (empty = save allowed).
+    control lane's first-match firewall. shared_demand targets are exempt
+    (multi-group by design — M2-E aggregation / M4-D irrigation). Returns
+    the conflict list (empty = save allowed).
     """
-    incoming_claims = target_claims([incoming])
+    incoming_claims = _exclusive_claims(target_claims([incoming]))
     incoming_gid = _group_gid(incoming)
     conflicts = []
     for gs in existing_groups or []:
         gid = _group_gid(gs)
         if gid == incoming_gid:
             continue
-        other_claims = target_claims([gs])
+        other_claims = _exclusive_claims(target_claims([gs]))
         for entity in sorted(set(incoming_claims) & set(other_claims)):
             conflicts.append({
                 "entity": entity,
