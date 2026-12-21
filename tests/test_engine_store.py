@@ -1,0 +1,240 @@
+"""Engine storage tests — pure parse/serialize round-trips, no HA runtime.
+
+The storage file is the single source of truth for group state (enabled /
+auto_master / rules), thresholds, runtime bookkeeping and the record ring
+buffer. Group identity (name) lives in config subentries; everything
+toggleable lives here so switch writes never touch the entry registry.
+"""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMP = os.path.abspath(
+    os.path.join(HERE, "..", "custom_components", "uninus_greenhouse_rule_engine")
+)
+if COMP not in sys.path:
+    sys.path.insert(0, COMP)
+
+import engine_store
+from engine import new_runtime_entry
+from engine_store import (
+    MAX_ENGINE_RECORDS,
+    ENGINE_STORAGE_VERSION,
+    EngineFile,
+    GroupState,
+    append_record,
+    parse_file,
+    serialize_file,
+)
+from rules import (
+    serialize_group,
+    validate_group,
+    validate_threshold,
+)
+
+
+def rule_raw(**kw):
+    raw = {
+        "name": "R",
+        "conditions": {"logic": "all", "children": [
+            {"kind": "compare", "sensor": "sensor.x", "op": "gt",
+             "target": {"value": 10}},
+        ]},
+        "actions": [{"kind": "fire_event", "event_type": "e"}],
+    }
+    raw.update(kw)
+    return raw
+
+
+def mk_group_raw(gid, **kw):
+    raw = {"id": gid, "name": "群組", "rules": [rule_raw()]}
+    raw.update(kw)
+    return raw
+
+
+def mk_file_dict(**kw):
+    data = {
+        "version": ENGINE_STORAGE_VERSION,
+        "groups": {},
+        "thresholds": [],
+        "runtime": {},
+        "records": [],
+        "m8": {},
+    }
+    data.update(kw)
+    return data
+
+
+class TestParseFile(unittest.TestCase):
+    def test_parse_minimal_file(self):
+        ef = parse_file(mk_file_dict())
+        self.assertEqual(ef.version, ENGINE_STORAGE_VERSION)
+        self.assertEqual(ef.groups, {})
+        self.assertEqual(ef.thresholds, [])
+        self.assertEqual(ef.runtime, {})
+        self.assertEqual(ef.records, [])
+        self.assertEqual(ef.m8, {"imported": {}, "dismissed": []})
+
+    def test_parse_missing_sections_default(self):
+        ef = parse_file({"version": 1})
+        self.assertEqual(ef.groups, {})
+        self.assertEqual(ef.m8["imported"], {})
+        self.assertEqual(ef.m8["dismissed"], [])
+
+    def test_parse_not_a_dict_raises(self):
+        with self.assertRaises(ValueError):
+            parse_file([])
+
+    def test_parse_group_with_rules(self):
+        g = validate_group(mk_group_raw("g1"))
+        data = mk_file_dict(groups={
+            "g1": {
+                "name": "風扇",
+                "enabled": True,
+                "auto_master": False,
+                "rules": serialize_group(g)["rules"],
+            },
+        })
+        ef = parse_file(data)
+        self.assertIn("g1", ef.groups)
+        gs = ef.groups["g1"]
+        self.assertEqual(gs.group_id, "g1")
+        self.assertEqual(gs.name, "風扇")
+        self.assertTrue(gs.enabled)
+        self.assertFalse(gs.auto_master)
+        self.assertEqual(len(gs.rules), 1)
+        self.assertEqual(gs.rules[0].id, g.rules[0].id)
+
+    def test_group_state_defaults(self):
+        ef = parse_file(mk_file_dict(groups={"g1": {}}))
+        gs = ef.groups["g1"]
+        self.assertEqual(gs.name, "")
+        self.assertTrue(gs.enabled)
+        self.assertTrue(gs.auto_master)
+        self.assertEqual(gs.rules, [])
+
+    def test_bad_rule_raises(self):
+        data = mk_file_dict(groups={"g1": {"rules": [{"name": ""}]}})
+        with self.assertRaises(ValueError):
+            parse_file(data)
+
+    def test_bad_threshold_raises(self):
+        data = mk_file_dict(thresholds=[{"name": ""}])
+        with self.assertRaises(ValueError):
+            parse_file(data)
+
+    def test_groups_not_a_dict_raises(self):
+        with self.assertRaises(ValueError):
+            parse_file(mk_file_dict(groups=[]))
+
+
+class TestRuntimeNormalization(unittest.TestCase):
+    def test_missing_keys_filled(self):
+        data = mk_file_dict(runtime={"r1": {"fired_count": 3}})
+        ef = parse_file(data)
+        row = ef.runtime["r1"]
+        self.assertEqual(row["fired_count"], 3)
+        self.assertIsNone(row["last_fired"])
+        self.assertIsNone(row["prev"])
+        self.assertIsNone(row["since"])
+        self.assertFalse(row["fired_episode"])
+
+    def test_wrong_typed_values_dropped_to_defaults(self):
+        data = mk_file_dict(runtime={"r1": {"last_fired": "x",
+                                            "fired_count": "y",
+                                            "prev": 1,
+                                            "fired_episode": "z"}})
+        ef = parse_file(data)
+        row = ef.runtime["r1"]
+        self.assertIsNone(row["last_fired"])
+        self.assertEqual(row["fired_count"], 0)
+        self.assertIs(row["prev"], None)   # 1 is not a bool
+        self.assertFalse(row["fired_episode"])
+
+    def test_non_dict_row_dropped(self):
+        data = mk_file_dict(runtime={"r1": 5, "r2": {"fired_count": 1}})
+        ef = parse_file(data)
+        self.assertNotIn("r1", ef.runtime)
+        self.assertIn("r2", ef.runtime)
+
+    def test_float_coercion(self):
+        data = mk_file_dict(runtime={"r1": {"last_fired": 5, "since": 1.5}})
+        ef = parse_file(data)
+        self.assertEqual(ef.runtime["r1"]["last_fired"], 5.0)
+        self.assertEqual(ef.runtime["r1"]["since"], 1.5)
+
+
+class TestRecords(unittest.TestCase):
+    def test_non_dict_records_dropped(self):
+        data = mk_file_dict(records=[{"ts": 1}, "junk", 5])
+        ef = parse_file(data)
+        self.assertEqual(ef.records, [{"ts": 1}])
+
+    def test_append_record_trims_to_cap(self):
+        records = []
+        for i in range(MAX_ENGINE_RECORDS + 50):
+            append_record(records, {"ts": float(i), "n": i})
+        self.assertEqual(len(records), MAX_ENGINE_RECORDS)
+        self.assertEqual(records[0]["n"], 50)          # oldest dropped
+        self.assertEqual(records[-1]["n"], MAX_ENGINE_RECORDS + 49)
+
+    def test_append_record_empty(self):
+        records = []
+        append_record(records, {"ts": 1.0})
+        self.assertEqual(records, [{"ts": 1.0}])
+
+
+class TestSerializeRoundTrip(unittest.TestCase):
+    def _sample(self):
+        g = validate_group(mk_group_raw("g1"))
+        groups = {"g1": GroupState(group_id="g1", name="遮陰", enabled=True,
+                                   auto_master=False, rules=g.rules)}
+        thresholds = [
+            validate_threshold({"id": "th1", "name": "光照", "value": 24000,
+                                "unit": "lx", "min": 0, "max": 120000,
+                                "step": 100, "exported": True,
+                                "entity_id": "number.th1"}),
+            validate_threshold({"id": "th2", "name": "內部", "value": 5}),
+        ]
+        runtime = {"r1": new_runtime_entry()}
+        runtime["r1"]["fired_count"] = 2
+        records = [{"ts": 1.0, "rule_id": "r1", "lane": "judgment"}]
+        m8 = {"imported": {"rc1": {"group_id": "g1", "imported_at": 9.0}},
+              "dismissed": ["rc2"]}
+        return EngineFile(groups=groups, thresholds=thresholds,
+                          runtime=runtime, records=records, m8=m8)
+
+    def test_round_trip(self):
+        ef = self._sample()
+        ef2 = parse_file(serialize_file(ef))
+        self.assertEqual(ef2.groups, ef.groups)
+        self.assertEqual(ef2.thresholds, ef.thresholds)
+        self.assertEqual(ef2.runtime, ef.runtime)
+        self.assertEqual(ef2.records, ef.records)
+        self.assertEqual(ef2.m8, ef.m8)
+
+    def test_serialize_is_plain_json(self):
+        import json
+        ef = self._sample()
+        blob = json.dumps(serialize_file(ef))   # must not raise
+        self.assertIn("th1", blob)
+
+    def test_new_runtime_row_shape(self):
+        row = new_runtime_entry()
+        self.assertEqual(row, {"last_fired": None, "fired_count": 0,
+                               "prev": None, "since": None,
+                               "fired_episode": False})
+
+
+class TestConstants(unittest.TestCase):
+    def test_storage_key_prefix(self):
+        self.assertEqual(engine_store.STORAGE_KEY_PREFIX,
+                         "uninus_greenhouse_rule_engine_store_")
+
+    def test_version(self):
+        self.assertEqual(ENGINE_STORAGE_VERSION, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
