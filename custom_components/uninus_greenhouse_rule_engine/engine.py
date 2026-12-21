@@ -1,0 +1,355 @@
+"""Pure rule evaluation: conditions, triggers, dual-lane group evaluation.
+
+No Home Assistant imports. Runtime wiring (subscriptions, timers, action
+execution, threshold number entities) lands in M1+; this module is the
+testable semantics core.
+
+Lane model (design §4.6, user decision 2026-12-21):
+- A rule with any ACTUATION_KINDS action belongs to the CONTROL lane:
+  firewall-style first-match ordered chain — the first matching control rule
+  wins; later control matches are recorded but shadowed (never actionable),
+  so no conflicting drive commands can fire.
+- Every other rule belongs to the JUDGMENT lane: evaluate-all — every match
+  is reported and actionable (subject to duration/cooldown gates).
+- ``actuation_enabled`` (entry D5) and the group ``auto_master`` gate the
+  CONTROL lane only. Judgment-lane hits stay actionable when either is off:
+  their events/services are the alarm/notification side (M8 audit-trail
+  precedent — the judgment side never waits on the actuation switch).
+
+Safety invariants (M8 parity, carried over):
+- No-reading states (None/""/unknown/unavailable/none) never match and never
+  drive; an unresolvable threshold/entity target never matches.
+- An empty condition group never matches (a rule must never fire on nothing).
+- Edge triggers never fire on unknown history (``previous=None``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+try:  # package import (runtime)
+    from .const import NO_READING
+    from .rules import (
+        ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
+    )
+except ImportError:  # flat import — unit tests add the component dir
+    from const import NO_READING
+    from rules import (
+        ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
+    )
+
+
+@dataclass(frozen=True)
+class RuleHit:
+    """One matched rule with its live condition snapshots and gate results."""
+
+    rule: Rule
+    lane: str = "judgment"
+    matched: bool = False
+    edge: bool = False
+    qualified: bool = False
+    cooldown_ok: bool = False
+    actionable: bool = False
+    shadowed: bool = False
+    snapshots: tuple = ()
+
+
+@dataclass(frozen=True)
+class GroupEvaluation:
+    """Result of one group pass: every hit + the control-lane chain winner."""
+
+    group_id: str = ""
+    hits: tuple = ()
+    control_hit: object = None
+
+
+# --------------------------------------------------------------------------
+# Target resolution
+# --------------------------------------------------------------------------
+
+def resolve_target(target, states, thresholds):
+    """Resolve one comparison target to a live value, or None (never matches).
+
+    - ``threshold_id`` → the live threshold value (None when missing)
+    - ``entity`` → the entity state as a finite float (None on no-reading,
+      missing entity, or non-numeric state — text entity values are never
+      numeric targets)
+    - ``value`` → the literal (number or string), as stored
+    """
+    if target.threshold_id:
+        return thresholds.get(target.threshold_id)
+    if target.entity:
+        raw = states.get(target.entity)
+        if raw in NO_READING:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return value
+    return target.value
+
+
+def _target_kind(target) -> str:
+    if target.threshold_id:
+        return "threshold"
+    if target.entity:
+        return "entity"
+    return "literal"
+
+
+# --------------------------------------------------------------------------
+# Condition evaluation
+# --------------------------------------------------------------------------
+
+def _snapshot(base: dict, current, matched: bool) -> dict:
+    snap = dict(base)
+    snap["current"] = current
+    snap["matched"] = matched
+    return snap
+
+
+def evaluate_condition(condition, states, thresholds):
+    """Evaluate one leaf condition. Returns (matched, [snapshot])."""
+    current = states.get(condition.sensor)
+
+    if condition.kind == "compare":
+        resolved = resolve_target(condition.target, states, thresholds)
+        base = {
+            "kind": "compare",
+            "sensor": condition.sensor,
+            "op": condition.op,
+            "target_kind": _target_kind(condition.target),
+            "target": serialize_target(condition.target),
+            "resolved": resolved,
+        }
+        if current in NO_READING or resolved is None:
+            return False, [_snapshot(base, current, False)]
+        if isinstance(resolved, str):
+            # String targets support equality only (M8 parity); ordering ops
+            # over strings never match.
+            if condition.op == "eq":
+                matched = str(current) == resolved
+            elif condition.op == "ne":
+                matched = str(current) != resolved
+            else:
+                matched = False
+            return matched, [_snapshot(base, current, matched)]
+        try:
+            cur = float(current)
+        except (TypeError, ValueError):
+            return False, [_snapshot(base, current, False)]
+        matched = {
+            "gt": cur > resolved,
+            "lt": cur < resolved,
+            "ge": cur >= resolved,
+            "le": cur <= resolved,
+            "eq": cur == resolved,
+            "ne": cur != resolved,
+        }[condition.op]
+        return matched, [_snapshot(base, current, matched)]
+
+    if condition.kind == "band":
+        low = resolve_target(condition.low, states, thresholds)
+        high = resolve_target(condition.high, states, thresholds)
+        base = {
+            "kind": "band",
+            "sensor": condition.sensor,
+            "zone": condition.zone,
+            "low": low,
+            "high": high,
+        }
+        if current in NO_READING or low is None or high is None:
+            return False, [_snapshot(base, current, False)]
+        if isinstance(low, str) or isinstance(high, str):
+            return False, [_snapshot(base, current, False)]
+        try:
+            cur = float(current)
+        except (TypeError, ValueError):
+            return False, [_snapshot(base, current, False)]
+        # Order-independent bounds (shade thresholdBounds pattern).
+        lo, hi = min(low, high), max(low, high)
+        if cur < lo:
+            computed = "below"
+        elif cur > hi:
+            computed = "above"
+        else:
+            computed = "in"
+        matched = computed == condition.zone
+        base["computed_zone"] = computed
+        return matched, [_snapshot(base, current, matched)]
+
+    # state
+    base = {
+        "kind": "state",
+        "sensor": condition.sensor,
+        "op": condition.op,
+        "value": condition.value,
+    }
+    if current in NO_READING:
+        return False, [_snapshot(base, current, False)]
+    if condition.op == "eq":
+        matched = str(current) == condition.value
+    else:
+        matched = str(current) != condition.value
+    return matched, [_snapshot(base, current, matched)]
+
+
+def evaluate_node(node, states, thresholds):
+    """Evaluate a condition tree node. Returns (matched, [leaf snapshots])."""
+    if isinstance(node, ConditionGroup):
+        if not node.children:
+            # Safety: an empty group never matches (M8 empty-rule rule).
+            return False, []
+        results = []
+        snapshots: list = []
+        for child in node.children:
+            matched, snaps = evaluate_node(child, states, thresholds)
+            results.append(matched)
+            snapshots.extend(snaps)
+        if node.logic == "all":
+            return all(results), snapshots
+        return any(results), snapshots
+    return evaluate_condition(node, states, thresholds)
+
+
+def rule_level_match(rule, states, thresholds):
+    """Level-trigger match of one rule's condition tree."""
+    return evaluate_node(rule.conditions, states, thresholds)
+
+
+# --------------------------------------------------------------------------
+# Triggers and timing gates
+# --------------------------------------------------------------------------
+
+def edge_fires(previous, current, direction):
+    """True on a real transition. Unknown history (previous=None) never fires."""
+    if previous is None:
+        return False
+    if direction == "rising":
+        return (not previous) and bool(current)
+    if direction == "falling":
+        return bool(previous) and (not current)
+    return False
+
+
+def duration_qualified(since, now, delay):
+    """True when the hit has persisted ``delay`` seconds (0 = immediate).
+
+    ``since`` is when the current uninterrupted match began (None = never
+    seen). Same signature-keyed semantics as water-control's qualify timer.
+    """
+    if delay is None or delay <= 0:
+        return True
+    if since is None:
+        return False
+    return (now - since) >= delay
+
+
+def cooldown_expired(last_fired, cooldown, now):
+    """True when a rule may run its side effects again (M8 parity)."""
+    if last_fired is None:
+        return True
+    return (now - last_fired) >= cooldown
+
+
+# --------------------------------------------------------------------------
+# Sensor index (requirement 4: sensor change → only affected groups)
+# --------------------------------------------------------------------------
+
+def _node_sensors(node, out: set) -> None:
+    if isinstance(node, ConditionGroup):
+        for child in node.children:
+            _node_sensors(child, out)
+        return
+    out.add(node.sensor)
+    for target in (node.target, node.low, node.high):
+        if target is not None and target.entity:
+            out.add(target.entity)
+
+
+def group_sensors(group) -> set:
+    """Every entity a group's conditions read (sensors + entity targets)."""
+    out: set = set()
+    for rule in group.rules:
+        _node_sensors(rule.conditions, out)
+    return out
+
+
+def build_sensor_index(groups) -> dict:
+    """entity_id → [group ids] — the sensor→group dispatch index."""
+    index: dict = {}
+    for group in groups:
+        for entity in group_sensors(group):
+            index.setdefault(entity, []).append(group.id)
+    return index
+
+
+# --------------------------------------------------------------------------
+# Group evaluation (dual lane)
+# --------------------------------------------------------------------------
+
+def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
+                   prev=None, duration_since=None, now=0.0,
+                   last_fired=None):
+    """One evaluation pass over a group's ordered rule chain.
+
+    ``prev`` maps rule_id → last level-match (edge history); ``duration_since``
+    maps rule_id → when the current uninterrupted match began; ``last_fired``
+    maps rule_id → last side-effect timestamp (cooldown). All maps default to
+    empty (fresh history).
+    """
+    prev = prev or {}
+    duration_since = duration_since or {}
+    last_fired = last_fired or {}
+
+    if not group.enabled:
+        return GroupEvaluation(group_id=group.id, hits=(), control_hit=None)
+
+    hits: list = []
+    control_hit = None
+    control_taken = False
+
+    for rule in group.rules:
+        if not rule.enabled:
+            continue
+        level_matched, snaps = rule_level_match(rule, states, thresholds)
+
+        is_edge = rule.trigger == "edge"
+        if is_edge:
+            matched = edge_fires(prev.get(rule.id), level_matched,
+                                 rule.edge_direction)
+        else:
+            matched = level_matched
+        if not matched:
+            continue
+
+        lane = rule_lane(rule)
+        qualified = duration_qualified(duration_since.get(rule.id), now,
+                                        rule.duration_seconds)
+        cd_ok = cooldown_expired(last_fired.get(rule.id), rule.cooldown, now)
+
+        shadowed = False
+        if lane == "control":
+            if control_taken:
+                shadowed = True
+            else:
+                control_taken = True
+        actionable = (
+            qualified and cd_ok and not shadowed
+            and (lane == "judgment"
+                 or (actuation_enabled and group.auto_master))
+        )
+        hit = RuleHit(
+            rule=rule, lane=lane, matched=True, edge=is_edge,
+            qualified=qualified, cooldown_ok=cd_ok,
+            actionable=actionable, shadowed=shadowed,
+            snapshots=tuple(snaps),
+        )
+        hits.append(hit)
+        if lane == "control" and not shadowed and control_hit is None:
+            control_hit = hit
+
+    return GroupEvaluation(group_id=group.id, hits=tuple(hits),
+                           control_hit=control_hit)

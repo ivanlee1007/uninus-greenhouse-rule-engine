@@ -1,0 +1,11 @@
+{
+  "domain": "uninus_greenhouse_rule_engine",
+  "name": "UNiNUS Greenhouse Rule Engine",
+  "codeowners": ["@ivanlee1007"],
+  "config_flow": false,
+  "documentation": "https://github.com/ivanlee1007/uninus-greenhouse-rule-engine",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/ivanlee1007/uninus-greenhouse-rule-engine/issues",
+  "version": "0.1.0"
+}

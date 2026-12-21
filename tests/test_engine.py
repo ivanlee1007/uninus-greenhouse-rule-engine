@@ -1,0 +1,472 @@
+"""Engine evaluation tests — conditions, triggers, dual-lane group eval.
+
+Pure Python, no HA runtime. Semantics pinned here are the ones the four
+source projects depend on (M8 no-reading safety, water hysteresis band,
+fan asymmetric logic, nutrient-tank edges).
+"""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMP = os.path.abspath(
+    os.path.join(HERE, "..", "custom_components", "uninus_greenhouse_rule_engine")
+)
+if COMP not in sys.path:
+    sys.path.insert(0, COMP)
+
+import const
+import engine
+import rules
+from engine import (
+    build_sensor_index, cooldown_expired, duration_qualified, edge_fires,
+    evaluate_condition, evaluate_group, evaluate_node, group_sensors,
+    resolve_target, rule_level_match,
+)
+from rules import (
+    Condition, ConditionGroup, Target,
+    validate_condition, validate_group, validate_rule,
+)
+
+
+# ---- raw-dict helpers (rule construction goes through validation) ----
+
+def cond_raw(sensor="sensor.x", op="gt", value=10.0, threshold_id="", entity=""):
+    target = {}
+    if threshold_id:
+        target["threshold_id"] = threshold_id
+    elif entity:
+        target["entity"] = entity
+    else:
+        target["value"] = value
+    return {"kind": "compare", "sensor": sensor, "op": op, "target": target}
+
+
+def band_raw(sensor="sensor.lvl", zone="below", low=1.0, high=2.0):
+    return {"kind": "band", "sensor": sensor, "zone": zone,
+            "low": {"value": low}, "high": {"value": high}}
+
+
+def state_raw(sensor="sensor.rain", op="eq", value="下雨中"):
+    return {"kind": "state", "sensor": sensor, "op": op, "value": value}
+
+
+def grp_raw(*children, logic="all"):
+    return {"logic": logic, "children": list(children)}
+
+
+def mk_rule(conditions=None, actions=None, **kw):
+    raw = {"name": "R",
+           "actions": actions if actions is not None else [
+               {"kind": "fire_event", "event_type": "e"}]}
+    if conditions is None:
+        raw["conditions"] = grp_raw(cond_raw())
+    elif isinstance(conditions, dict):
+        raw["conditions"] = conditions
+    else:
+        raw["conditions"] = grp_raw(*conditions)
+    raw.update(kw)
+    return validate_rule(raw)
+
+
+# ---- object helpers (evaluate_* take constructed nodes) ----
+
+def cond(**kw):
+    return validate_condition(cond_raw(**kw))
+
+
+def band(zone="below", sensor="sensor.lvl", low=1.0, high=2.0):
+    return validate_condition(band_raw(sensor=sensor, zone=zone, low=low, high=high))
+
+
+def state_c(op="eq", sensor="sensor.rain", value="下雨中"):
+    return validate_condition(state_raw(sensor=sensor, op=op, value=value))
+
+
+def grp(*children, logic="all"):
+    return ConditionGroup(logic=logic, children=list(children))
+
+
+class TestResolveTarget(unittest.TestCase):
+    def test_literal(self):
+        self.assertEqual(resolve_target(Target(value=5.0), {}, {}), 5.0)
+        self.assertEqual(resolve_target(Target(value="a"), {}, {}), "a")
+
+    def test_threshold(self):
+        self.assertEqual(resolve_target(Target(threshold_id="t"), {}, {"t": 7.0}), 7.0)
+        self.assertIsNone(resolve_target(Target(threshold_id="missing"), {}, {"t": 1.0}))
+
+    def test_entity(self):
+        states = {"number.a": "12.5", "number.b": "unavailable",
+                  "number.c": "not-a-number"}
+        self.assertEqual(resolve_target(Target(entity="number.a"), states, {}), 12.5)
+        self.assertIsNone(resolve_target(Target(entity="number.b"), states, {}))
+        self.assertIsNone(resolve_target(Target(entity="number.c"), states, {}))
+        self.assertIsNone(resolve_target(Target(entity="number.missing"), states, {}))
+
+    def test_string_entity_value_never_numeric(self):
+        states = {"sensor.s": "下雨中"}
+        self.assertIsNone(resolve_target(Target(entity="sensor.s"), states, {}))
+
+
+class TestCompareCondition(unittest.TestCase):
+    def test_numeric_ops(self):
+        self.assertTrue(evaluate_condition(cond(op="gt"), {"sensor.x": "10.5"}, {})[0])
+        self.assertFalse(evaluate_condition(cond(op="gt"), {"sensor.x": "10.0"}, {})[0])
+        self.assertTrue(evaluate_condition(cond(op="ge"), {"sensor.x": "10.0"}, {})[0])
+        self.assertTrue(evaluate_condition(cond(op="lt", value=11), {"sensor.x": "10.5"}, {})[0])
+        self.assertTrue(evaluate_condition(cond(op="le", value=10), {"sensor.x": "10.0"}, {})[0])
+        self.assertTrue(evaluate_condition(cond(op="eq"), {"sensor.x": "10.0"}, {})[0])
+        self.assertTrue(evaluate_condition(cond(op="ne"), {"sensor.x": "10.5"}, {})[0])
+
+    def test_no_reading_never_matches(self):
+        for current in (None, "", "unknown", "unavailable", "none"):
+            matched, _ = evaluate_condition(cond(), {"sensor.x": current}, {})
+            self.assertFalse(matched, current)
+        self.assertFalse(evaluate_condition(cond(), {}, {})[0])
+
+    def test_string_equality(self):
+        c = cond(op="eq", value="下雨中")
+        self.assertTrue(evaluate_condition(c, {"sensor.x": "下雨中"}, {})[0])
+        self.assertFalse(evaluate_condition(c, {"sensor.x": "沒下雨"}, {})[0])
+        c_ne = cond(op="ne", value="下雨中")
+        self.assertTrue(evaluate_condition(c_ne, {"sensor.x": "沒下雨"}, {})[0])
+
+    def test_ordering_op_vs_string_never_matches(self):
+        # M8 parity: ordering ops over string targets never match
+        c = cond(op="gt", value="下雨中")
+        self.assertFalse(evaluate_condition(c, {"sensor.x": "沒下雨"}, {})[0])
+        self.assertFalse(evaluate_condition(c, {"sensor.x": "99"}, {})[0])
+
+    def test_non_numeric_state_vs_numeric(self):
+        self.assertFalse(evaluate_condition(cond(op="gt"), {"sensor.x": "下雨中"}, {})[0])
+
+    def test_threshold_resolution(self):
+        c = cond(op="gt", threshold_id="th")
+        self.assertTrue(evaluate_condition(c, {"sensor.x": "11"}, {"th": 10.0})[0])
+        self.assertFalse(evaluate_condition(c, {"sensor.x": "9"}, {"th": 10.0})[0])
+        self.assertFalse(evaluate_condition(c, {"sensor.x": "99"}, {})[0])
+
+    def test_entity_target(self):
+        c = cond(op="lt", entity="number.th")
+        states = {"sensor.x": "5", "number.th": "10"}
+        self.assertTrue(evaluate_condition(c, states, {})[0])
+        states2 = dict(states, **{"number.th": "unavailable"})
+        self.assertFalse(evaluate_condition(c, states2, {})[0])
+
+    def test_snapshot_shape(self):
+        _, snaps = evaluate_condition(cond(op="gt", threshold_id="th"),
+                                      {"sensor.x": "11"}, {"th": 10.0})
+        self.assertEqual(len(snaps), 1)
+        s = snaps[0]
+        for key in ("sensor", "op", "target_kind", "target", "resolved",
+                    "current", "matched"):
+            self.assertIn(key, s)
+        self.assertEqual(s["matched"], True)
+        self.assertEqual(s["resolved"], 10.0)
+
+
+class TestBandCondition(unittest.TestCase):
+    def test_zones(self):
+        self.assertTrue(evaluate_condition(band(zone="below"), {"sensor.lvl": "0.5"}, {})[0])
+        self.assertFalse(evaluate_condition(band(zone="below"), {"sensor.lvl": "1.5"}, {})[0])
+        self.assertTrue(evaluate_condition(band(zone="in"), {"sensor.lvl": "1.5"}, {})[0])
+        self.assertTrue(evaluate_condition(band(zone="above"), {"sensor.lvl": "2.5"}, {})[0])
+        self.assertFalse(evaluate_condition(band(zone="above"), {"sensor.lvl": "2.0"}, {})[0])
+
+    def test_boundary_strictness(self):
+        # below = strictly less than low; above = strictly greater than high;
+        # in = [low, high] inclusive. Pinned so water/shade migrations agree.
+        self.assertFalse(evaluate_condition(band(zone="below", low=1.0), {"sensor.lvl": "1.0"}, {})[0])
+        self.assertTrue(evaluate_condition(band(zone="in", low=1.0), {"sensor.lvl": "1.0"}, {})[0])
+        self.assertTrue(evaluate_condition(band(zone="in", low=1.0), {"sensor.lvl": "2.0"}, {})[0])
+        self.assertFalse(evaluate_condition(band(zone="above", high=2.0), {"sensor.lvl": "2.0"}, {})[0])
+
+    def test_order_independent_bounds(self):
+        # shade model.js thresholdBounds pattern: swapped bounds render the same
+        a = evaluate_condition(band(zone="below", low=2.0, high=1.0), {"sensor.lvl": "0.5"}, {})[0]
+        b = evaluate_condition(band(zone="below", low=1.0, high=2.0), {"sensor.lvl": "0.5"}, {})[0]
+        self.assertEqual(a, b)
+        self.assertTrue(a)
+
+    def test_water_refill_semantics(self):
+        below = band(zone="below", low=1.0, high=2.0)
+        above = band(zone="above", low=1.0, high=2.0)
+        self.assertTrue(evaluate_condition(below, {"sensor.lvl": "0.4"}, {})[0])
+        self.assertFalse(evaluate_condition(above, {"sensor.lvl": "0.4"}, {})[0])
+        self.assertTrue(evaluate_condition(above, {"sensor.lvl": "2.5"}, {})[0])
+        self.assertFalse(evaluate_condition(below, {"sensor.lvl": "2.5"}, {})[0])
+
+    def test_no_reading_and_unresolvable(self):
+        for current in (None, "", "unknown", "unavailable"):
+            self.assertFalse(evaluate_condition(band(), {"sensor.lvl": current}, {})[0])
+        c2 = validate_condition({"kind": "band", "sensor": "sensor.lvl", "zone": "below",
+                                 "low": {"threshold_id": "missing"}, "high": {"value": 2.0}})
+        self.assertFalse(evaluate_condition(c2, {"sensor.lvl": "0.5"}, {})[0])
+
+    def test_snapshot_includes_zone(self):
+        _, snaps = evaluate_condition(band(zone="above"), {"sensor.lvl": "3"}, {})
+        self.assertEqual(snaps[0]["kind"], "band")
+        self.assertEqual(snaps[0]["zone"], "above")
+        self.assertEqual(snaps[0]["matched"], True)
+
+
+class TestStateCondition(unittest.TestCase):
+    def test_eq_ne(self):
+        self.assertTrue(evaluate_condition(state_c(), {"sensor.rain": "下雨中"}, {})[0])
+        self.assertFalse(evaluate_condition(state_c(), {"sensor.rain": "沒下雨"}, {})[0])
+        self.assertTrue(evaluate_condition(state_c(op="ne"), {"sensor.rain": "沒下雨"}, {})[0])
+
+    def test_no_reading(self):
+        for current in (None, "", "unknown", "unavailable"):
+            self.assertFalse(evaluate_condition(state_c(), {"sensor.rain": current}, {})[0])
+
+    def test_binary_on_off(self):
+        c = validate_condition({"kind": "state", "sensor": "binary_sensor.x",
+                                "op": "eq", "value": "on"})
+        self.assertTrue(evaluate_condition(c, {"binary_sensor.x": "on"}, {})[0])
+        self.assertFalse(evaluate_condition(c, {"binary_sensor.x": "off"}, {})[0])
+
+
+class TestNodeEvaluation(unittest.TestCase):
+    def test_all_any(self):
+        a, b = cond(value=1), cond(op="lt", value=0)
+        self.assertFalse(evaluate_node(grp(a, b), {"sensor.x": "5"}, {})[0])
+        self.assertTrue(evaluate_node(grp(a, b, logic="any"), {"sensor.x": "5"}, {})[0])
+        self.assertTrue(evaluate_node(grp(a), {"sensor.x": "5"}, {})[0])
+
+    def test_nested(self):
+        # (t>29 OR h>93) — fan-style OR inside a tree
+        nested = grp(cond(sensor="sensor.t", op="gt", value=29),
+                     cond(sensor="sensor.h", op="gt", value=93),
+                     logic="any")
+        self.assertTrue(evaluate_node(nested, {"sensor.t": "20", "sensor.h": "95"}, {})[0])
+        self.assertFalse(evaluate_node(nested, {"sensor.t": "20", "sensor.h": "50"}, {})[0])
+
+    def test_nested_group_child(self):
+        nested = grp(cond(value=1),
+                     grp(cond(op="lt", value=0), cond(op="eq", value=5), logic="any"),
+                     logic="all")
+        # sensor.x=5: first cond (5>1) True; inner any: (5<0)F or (5==5)T -> T
+        self.assertTrue(evaluate_node(nested, {"sensor.x": "5"}, {})[0])
+        # sensor.x=0.5: first cond False -> all False
+        self.assertFalse(evaluate_node(nested, {"sensor.x": "0.5"}, {})[0])
+
+    def test_empty_group_never_matches(self):
+        matched, snaps = evaluate_node(grp(), {"sensor.x": "99"}, {})
+        self.assertFalse(matched)
+        self.assertEqual(snaps, [])
+
+    def test_snapshots_flattened(self):
+        _, snaps = evaluate_node(grp(cond(value=1), cond(op="lt", value=0)),
+                                 {"sensor.x": "5"}, {})
+        self.assertEqual(len(snaps), 2)
+
+
+class TestRuleLevelMatch(unittest.TestCase):
+    def test_fan_asymmetric_two_rules(self):
+        # fan semantics as TWO ordered rules under first-match (design §4.2)
+        on_rule = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.t", op="gt", value=29),
+            cond_raw(sensor="sensor.h", op="gt", value=93), logic="any"),
+            actions=[{"kind": "device_turn_on", "target": "fan.a"}])
+        off_rule = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.t", op="le", value=25),
+            cond_raw(sensor="sensor.h", op="le", value=81)),
+            actions=[{"kind": "device_turn_off", "target": "fan.a"}])
+        hot = {"sensor.t": "31", "sensor.h": "50"}
+        self.assertTrue(rule_level_match(on_rule, hot, {})[0])
+        self.assertFalse(rule_level_match(off_rule, hot, {})[0])
+        cool = {"sensor.t": "24", "sensor.h": "50"}
+        self.assertFalse(rule_level_match(on_rule, cool, {})[0])
+        self.assertTrue(rule_level_match(off_rule, cool, {})[0])
+        mid = {"sensor.t": "27", "sensor.h": "85"}
+        self.assertFalse(rule_level_match(on_rule, mid, {})[0])
+        self.assertFalse(rule_level_match(off_rule, mid, {})[0])
+
+
+class TestEdgeAndTiming(unittest.TestCase):
+    def test_edge_fires(self):
+        self.assertTrue(edge_fires(False, True, "rising"))
+        self.assertFalse(edge_fires(True, True, "rising"))
+        self.assertFalse(edge_fires(None, True, "rising"))   # unknown history: no fire
+        self.assertTrue(edge_fires(True, False, "falling"))
+        self.assertFalse(edge_fires(False, False, "falling"))
+        self.assertFalse(edge_fires(None, False, "falling"))
+
+    def test_duration_qualified(self):
+        self.assertTrue(duration_qualified(None, 100.0, 0))      # 0 = immediate
+        self.assertFalse(duration_qualified(None, 100.0, 30))    # never seen
+        self.assertFalse(duration_qualified(90.0, 100.0, 30))    # only 10s held
+        self.assertTrue(duration_qualified(70.0, 100.0, 30))     # exactly 30s
+        self.assertTrue(duration_qualified(50.0, 100.0, 30))
+
+    def test_cooldown_expired(self):
+        self.assertTrue(cooldown_expired(None, 180, 1000.0))
+        self.assertFalse(cooldown_expired(900.0, 180, 1000.0))
+        self.assertTrue(cooldown_expired(820.0, 180, 1000.0))
+
+
+class TestGroupSensors(unittest.TestCase):
+    def test_collects_condition_sensors_and_entity_targets(self):
+        rule = mk_rule(conditions=[
+            cond_raw(sensor="sensor.a", value=1),
+            cond_raw(sensor="sensor.b", entity="number.th", op="gt"),
+            state_raw(sensor="sensor.c"),
+            band_raw(sensor="sensor.d"),
+        ])
+        g = validate_group({"id": "g", "name": "G", "rules": [rule]})
+        sensors = group_sensors(g)
+        self.assertEqual(sensors, {"sensor.a", "sensor.b", "number.th",
+                                   "sensor.c", "sensor.d"})
+
+    def test_sensor_index(self):
+        r1 = mk_rule(id="r1", conditions=[cond_raw(sensor="sensor.shared")])
+        r2 = mk_rule(id="r2", conditions=[cond_raw(sensor="sensor.other")])
+        ga = validate_group({"id": "ga", "name": "A", "rules": [r1]})
+        gb = validate_group({"id": "gb", "name": "B", "rules": [r1, r2]})
+        idx = build_sensor_index([ga, gb])
+        self.assertEqual(set(idx["sensor.shared"]), {"ga", "gb"})
+        self.assertEqual(set(idx["sensor.other"]), {"gb"})
+
+
+class TestEvaluateGroupDualLane(unittest.TestCase):
+    def _group(self):
+        drive_on = mk_rule(id="r_on", name="開",
+                           conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                           actions=[{"kind": "device_turn_on", "target": "fan.a"}])
+        drive_off = mk_rule(id="r_off", name="關",
+                            conditions=grp_raw(cond_raw(sensor="sensor.t", op="le", value=25)),
+                            actions=[{"kind": "device_turn_off", "target": "fan.a"}])
+        alarm = mk_rule(id="r_alarm", name="警報",
+                        conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=35)),
+                        actions=[{"kind": "fire_event", "event_type": "heat_alarm"}])
+        return validate_group({"id": "g", "name": "風扇",
+                               "rules": [drive_on, drive_off, alarm]})
+
+    def test_control_lane_first_match(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "30"}, {})
+        control = [h for h in ev.hits if h.lane == "control"]
+        self.assertEqual(len(control), 1)
+        self.assertEqual(control[0].rule.id, "r_on")
+        self.assertTrue(control[0].actionable)
+        self.assertEqual(ev.control_hit.rule.id, "r_on")
+
+    def test_judgment_lane_evaluate_all(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        judgment = [h for h in ev.hits if h.lane == "judgment"]
+        self.assertEqual(len(judgment), 1)
+        self.assertEqual(judgment[0].rule.id, "r_alarm")
+        self.assertTrue(judgment[0].actionable)
+        self.assertEqual(ev.control_hit.rule.id, "r_on")
+
+    def test_first_match_stops_control_chain(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r1", conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "device_turn_on", "target": "fan.a"}]),
+            mk_rule(id="r2", conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=25)),
+                    actions=[{"kind": "device_turn_off", "target": "fan.a"}]),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "30"}, {}, actuation_enabled=True)
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertEqual(len(controls), 2)
+        self.assertTrue(controls[0].actionable)
+        self.assertFalse(controls[1].actionable)
+        self.assertTrue(controls[1].shadowed)
+
+    def test_actuation_disabled_judgment_still_actionable(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "40"}, {}, actuation_enabled=False)
+        control = [h for h in ev.hits if h.lane == "control"][0]
+        judgment = [h for h in ev.hits if h.lane == "judgment"][0]
+        self.assertFalse(control.actionable)   # D5 off: no device drive
+        self.assertTrue(control.matched)       # but still reported
+        self.assertTrue(judgment.actionable)   # judgment side unaffected
+
+    def test_manual_master_pauses_control_only(self):
+        g = self._group()
+        g.auto_master = False
+        ev = evaluate_group(g, {"sensor.t": "40"}, {}, actuation_enabled=True)
+        control = [h for h in ev.hits if h.lane == "control"][0]
+        judgment = [h for h in ev.hits if h.lane == "judgment"][0]
+        self.assertFalse(control.actionable)
+        self.assertTrue(judgment.actionable)
+
+    def test_disabled_group_evaluates_nothing(self):
+        g = self._group()
+        g.enabled = False
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        self.assertEqual(ev.hits, ())
+        self.assertIsNone(ev.control_hit)
+
+    def test_disabled_rule_skipped(self):
+        g = self._group()
+        g.rules[2].enabled = False
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        ids = {h.rule.id for h in ev.hits}
+        self.assertNotIn("r_alarm", ids)
+
+    def test_cooldown_gates_actionability_not_match(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "40"}, {},
+                            actuation_enabled=True,
+                            last_fired={"r_alarm": 99.0}, now=100.0)
+        judgment = [h for h in ev.hits if h.lane == "judgment"][0]
+        self.assertTrue(judgment.matched)
+        self.assertFalse(judgment.cooldown_ok)
+        self.assertFalse(judgment.actionable)
+
+    def test_duration_gate(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_d", duration_seconds=30,
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=29)),
+                    actions=[{"kind": "device_turn_on", "target": "fan.a"}]),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "40"}, {}, actuation_enabled=True,
+                            duration_since={"r_d": 90.0}, now=100.0)
+        hit = ev.hits[0]
+        self.assertTrue(hit.matched)
+        self.assertFalse(hit.qualified)
+        self.assertFalse(hit.actionable)
+        ev2 = evaluate_group(g, {"sensor.t": "40"}, {}, actuation_enabled=True,
+                             duration_since={"r_d": 50.0}, now=100.0)
+        self.assertTrue(ev2.hits[0].qualified)
+        self.assertTrue(ev2.hits[0].actionable)
+
+    def test_edge_trigger_rule(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_e", trigger="edge", edge_direction="rising",
+                    conditions=grp_raw(cond_raw(sensor="sensor.t", op="gt", value=35)),
+                    actions=[{"kind": "fire_event", "event_type": "heat_alarm"}]),
+        ]})
+        # level matches but no rising edge (prev True): not a hit
+        ev = evaluate_group(g, {"sensor.t": "40"}, {}, prev={"r_e": True})
+        self.assertEqual(ev.hits, ())
+        # rising edge: prev False, now matching
+        ev2 = evaluate_group(g, {"sensor.t": "40"}, {}, prev={"r_e": False})
+        self.assertEqual(len(ev2.hits), 1)
+        self.assertTrue(ev2.hits[0].edge)
+        self.assertTrue(ev2.hits[0].actionable)
+        # falling edge does not fire a rising rule
+        ev3 = evaluate_group(g, {"sensor.t": "30"}, {}, prev={"r_e": False})
+        self.assertEqual(ev3.hits, ())
+
+    def test_snapshots_on_hits(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "40"}, {})
+        self.assertTrue(ev.hits)
+        for hit in ev.hits:
+            self.assertTrue(hit.snapshots)
+            self.assertTrue(all("matched" in s for s in hit.snapshots))
+
+    def test_no_reading_never_drives(self):
+        g = self._group()
+        ev = evaluate_group(g, {"sensor.t": "unavailable"}, {})
+        self.assertEqual(ev.hits, ())
+        self.assertIsNone(ev.control_hit)
+
+
+if __name__ == "__main__":
+    unittest.main()
