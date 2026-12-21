@@ -38,7 +38,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -310,6 +310,7 @@ class RuleRuntime:
             self._hass, refs, self._on_state_change
         )
 
+    @callback
     def _on_state_change(self, event: Event) -> None:
         entity = (event.data or {}).get("entity_id")
         if not entity:
@@ -329,6 +330,7 @@ class RuleRuntime:
             self._hass, CONVERGENCE_TICK_SECONDS, self._on_tick
         )
 
+    @callback
     def _on_tick(self, _now) -> None:
         self._tick_unsub = None
         if not self._running:
@@ -349,6 +351,7 @@ class RuleRuntime:
             self._hass, SAVE_DEBOUNCE_SECONDS, self._on_save_timer
         )
 
+    @callback
     def _on_save_timer(self, _now) -> None:
         self._save_unsub = None
         self._hass.async_create_task(self._store.async_save(self._file))
@@ -416,7 +419,12 @@ class RuleRuntime:
         # The ENTITY REGISTRY is the existence truth — the state machine
         # misses entities of unloaded integrations (boot-time false faults)
         # and an unavailable entity is a runtime state, not a structural one.
-        known = set(er.async_get(self._hass).async_entities)
+        # 2026.12+: the registry container is ``entities`` (entity_id ->
+        # RegistryEntry); the old ``async_entities`` attribute is gone.
+        known = {
+            reg_entry.entity_id
+            for reg_entry in er.async_get(self._hass).entities.values()
+        }
         return structural_faults(
             group_from_state(gs), self._file.thresholds, known
         )
@@ -975,6 +983,7 @@ class RuleRuntime:
             self._hass, REBUILD_REFRESH_DELAY, self._deferred_refresh
         )
 
+    @callback
     def _deferred_refresh(self, _now) -> None:
         self._refresh_unsub = None
         self._refresh_entities()
