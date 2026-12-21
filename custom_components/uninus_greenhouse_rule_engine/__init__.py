@@ -127,6 +127,17 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         websocket_api.async_register_command(hass, command)
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove a config entry — delete its engine storage file (zero residue).
+
+    Called by HA after the entry has been unloaded (async_unload_entry
+    already flushed the file); this removes the ``.storage`` artifact so a
+    disposable test entry leaves nothing behind.
+    """
+    store = EngineStore(hass, entry.entry_id)
+    await store.async_remove()
+
+
 async def _async_handle_entry_update(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> None:

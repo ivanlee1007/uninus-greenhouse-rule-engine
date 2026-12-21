@@ -288,3 +288,17 @@ class EngineStore:
     async def async_save(self, engine_file: EngineFile) -> None:
         """Atomic full-file replacement."""
         await self._store.async_save(serialize_file(engine_file))
+
+    async def async_remove(self) -> None:
+        """Delete the storage file (entry removal — zero-residue cleanup).
+
+        A missing file is not an error; HA's Store.async_remove already
+        tolerates it, but the guard keeps unusual backends from raising.
+        """
+        try:
+            await self._store.async_remove()
+        except Exception:
+            _LOGGER.warning(
+                "Could not remove engine storage for entry %s",
+                self._entry_id, exc_info=True,
+            )
