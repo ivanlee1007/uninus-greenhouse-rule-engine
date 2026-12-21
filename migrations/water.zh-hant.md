@@ -63,9 +63,23 @@ fixtures：ph＝`input_number.sim_n11_fd477d68cb_ph_source`（0..14，現 5.7）
 | 8 | ec→0.86（回帶內） | **ec-recovery** fires | falling edge |
 | 9 | ph=5.0 後 → unavailable | recovery fires（level False→falling） | fail-closed；input_number 無 unavailable 態 → live 略，語義由 NO_READING＋edge 分析保證 |
 
-## Parity 執行結果（待跑）
+## Parity 執行結果（.223 實機，2026-12-22）
 
-（於 .223 執行後回填。）
+拋棄式 entry `01MACSX13X4Q1DTR9P27J7KED2`、群組 `M4B-water-parity`（`6ffa87e6a023`）、D5 on、風扇群組已停用。**規則集通過引擎驗證**（edge 規則＋fire_event 動作合法）。**7/7 通過**（觀測：edge 觸發立即、records ts 偵測）：
+
+| 矩陣# | 結果 | 實測 |
+|---|---|---|
+| 1 baseline 帶內 | ✓ | ph=5.8、ec=0.86 → 無告警（waterRecords=0） |
+| 2 ph 低側告警 | ✓ | ph→5.0（<5.5）→ ph-alarm（rising） |
+| 3 ph 恢復 | ✓ | ph→5.8 → ph-recovery（falling） |
+| 4 ph 等於門檻 | ✓ | ph→5.5 → 無告警（strict 邊界） |
+| 5 ph 高側告警 | ✓ | ph→6.5（>6.0）→ ph-alarm |
+| 6 ph 恢復2 | ✓ | ph→5.8 → ph-recovery |
+| 7 ec 低側告警 | ✓ | ec→0.5（<0.8）→ ec-alarm（無 ph 交叉觸發） |
+| 8 ec 恢復 | ✓ | ec→0.86 → ec-recovery |
+| 9 unavailable | 略 | input_number 無 unavailable 態；fail-closed 保證 |
+
+**清理狀態**：水質群組已停用、fixtures 還原（ph=5.8、ec=0.86 帶內）；使用者 entry `01MACPYDC9909TE5ZJZ9JDF8S2` 完整。測試 entry 無法經 API 刪除 → 需經 Integrations UI。
 
 ## 差異登記（切換時使用者裁定）
 
