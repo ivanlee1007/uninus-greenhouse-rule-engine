@@ -890,17 +890,20 @@ class RuleRuntime:
             ent = mapping[key]
             if key not in desired:
                 mapping.pop(key)
-                if ent.hass is not None:
-                    # Entity.async_remove is a coroutine (final API) — a bare
-                    # call would only create an un-awaited coroutine and the
-                    # entity would never be removed. _reconcile_map only runs
-                    # on the event loop (all callers are @callback/async), so
-                    # fire-and-forget it as a loop task.
-                    coro = ent.async_remove()
+                entity_id = getattr(ent, "entity_id", None)
+                if entity_id:
+                    # Canonical full removal: deleting the registry entry
+                    # fires EVENT_ENTITY_REGISTRY_UPDATED(action=remove),
+                    # and the entity's own listener then detaches it from
+                    # the platform and removes its state (Entity.
+                    # _async_process_registry_update_or_remove). A bare
+                    # Entity.async_remove() would only mark the state
+                    # unavailable and leave a registry ghost behind; an
+                    # un-awaited call would do nothing at all.
+                    # registry.async_remove tolerates missing ids.
                     try:
-                        self._hass.async_create_task(coro)
+                        er.async_get(self._hass).async_remove(entity_id)
                     except Exception:  # noqa: BLE001 — registry races survive
-                        coro.close()
                         _LOGGER.debug("Could not remove stale %s %s", label, key)
             elif (
                 ent.hass is None
