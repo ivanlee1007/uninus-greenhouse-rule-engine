@@ -1,0 +1,95 @@
+{
+  "_comment": "M4-D refill/water-control parity rule set for .223 — group_save payload(s). THREE groups: two shared-alarm member groups (M4D-alarm-a / M4D-alarm-b, cross-group same target — exercises the M4-D exclusivity exemption for shared_demand) + one refill hysteresis group (M4D-refill, start/stop device pair). Fixtures (README): level sources water_sim_level_a/b, thresholds low=27 / high=29 (as literals here, matching the M4-A/B literal-threshold approach; high_water_th=29 / low_water_th=27), output proxy input_boolean.test_toggle. Entity domains (input_number. vs sensor.) TO CONFIRM against live .223 during parity — correct if mismatched; the compare semantics are unaffected. Alarm bounds are INCLUSIVE (alarm_group.py:48-52: level<=low or level>=high) -> compare le/ge, NOT band (band below/above are strict and cannot express <=/>= ). Refill is a continuous hysteresis controller (auto.py:1284-1293): level<=lower ON after qualify delay, level>=upper OFF, in-band HOLD (already-running continues, new demand does not start) -> expressed as a start/stop rule pair (in-band both conditions false -> device holds its state). duration 5s substitutes the source qualify/alarm delay for test speed (granularity note: the engine duration gate is checked at evaluation time — events plus a 15s convergence tick — not at an exact deadline). D5 ON + group enabled for the control lane. shared_demand_on = M2-E aggregate member (OR over members; last member release -> OFF; a restart disarms and keeps the demand_on baseline; re-arm is explicit). Cutover binds real level sensors + threshold number entities instead of literals.",
+  "groups": [
+    {
+      "id": "",
+      "name": "M4D-alarm-a",
+      "enabled": true,
+      "auto_master": true,
+      "rules": [
+        {
+          "name": "tank-a-alarm",
+          "enabled": true,
+          "trigger": "level",
+          "cooldown": 0,
+          "duration_seconds": 5,
+          "conditions": {
+            "logic": "any",
+            "children": [
+              {"kind": "compare", "sensor": "input_number.water_sim_level_a", "op": "le", "target": {"value": 27}},
+              {"kind": "compare", "sensor": "input_number.water_sim_level_a", "op": "ge", "target": {"value": 29}}
+            ]
+          },
+          "actions": [
+            {"kind": "shared_demand_on", "target": "input_boolean.test_toggle"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "",
+      "name": "M4D-alarm-b",
+      "enabled": true,
+      "auto_master": true,
+      "rules": [
+        {
+          "name": "tank-b-alarm",
+          "enabled": true,
+          "trigger": "level",
+          "cooldown": 0,
+          "duration_seconds": 5,
+          "conditions": {
+            "logic": "any",
+            "children": [
+              {"kind": "compare", "sensor": "input_number.water_sim_level_b", "op": "le", "target": {"value": 27}},
+              {"kind": "compare", "sensor": "input_number.water_sim_level_b", "op": "ge", "target": {"value": 29}}
+            ]
+          },
+          "actions": [
+            {"kind": "shared_demand_on", "target": "input_boolean.test_toggle"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "",
+      "name": "M4D-refill",
+      "enabled": true,
+      "auto_master": true,
+      "rules": [
+        {
+          "name": "refill-start",
+          "enabled": true,
+          "trigger": "level",
+          "cooldown": 0,
+          "duration_seconds": 5,
+          "conditions": {
+            "logic": "all",
+            "children": [
+              {"kind": "compare", "sensor": "input_number.water_sim_level_a", "op": "le", "target": {"value": 27}}
+            ]
+          },
+          "actions": [
+            {"kind": "device_turn_on", "target": "input_boolean.test_toggle"}
+          ]
+        },
+        {
+          "name": "refill-stop",
+          "enabled": true,
+          "trigger": "level",
+          "cooldown": 0,
+          "duration_seconds": 0,
+          "conditions": {
+            "logic": "all",
+            "children": [
+              {"kind": "compare", "sensor": "input_number.water_sim_level_a", "op": "ge", "target": {"value": 29}}
+            ]
+          },
+          "actions": [
+            {"kind": "device_turn_off", "target": "input_boolean.test_toggle"}
+          ]
+        }
+      ]
+    }
+  ]
+}
