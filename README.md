@@ -1,0 +1,50 @@
+# UNiNUS Greenhouse Rule Engine
+
+UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rule_engine` ＋ Lovelace 規則編輯卡片 `uninus-greenhouse-rule-engine-card`。
+
+> 狀態：**規劃階段**。規畫建議與實做計畫詳見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)；尚未實作。
+
+## 目標
+
+一個通用規則引擎，吸收五個現有專案（捲揚因果 M8、遮陰、補水、風扇、養液水質）「比對條件→執行動作」的需求，讓新設施只需要「定義規則」、不必「寫控制邏輯」：
+
+- 條件可為複數個、彼此有 AND／OR 邏輯關係（可巢狀）
+- 動作可為複數個、彼此有執行順序關係
+- 規則可分群組（風扇、遮陰、捲揚、補水…）；感測器變動時只重算有該感測器參與的群組
+- 驅動實體設備的規則採防火牆式 first-match；不驅動設備的規則做完整評估
+- 使用者自訂門檻值可選擇是否匯出；匯出時引擎產生對應的 HA number entity
+
+## 已確認決策（2026-12-21）
+
+| # | 決策 |
+|---|---|
+| 1 | rollup-causal 內建 M8 規則**保留**；安裝整合後以正規化規則形式顯示在規則編輯器，使用者可自由修改／刪除 |
+| 2 | 門檻值匯出預設**不匯出**（per-門檻 opt-in；匯出時產生 number entity） |
+| 3 | 命名：整合 `uninus_greenhouse_rule_engine`、卡片 repo `uninus-greenhouse-rule-engine-card` |
+| 4 | 邊緣觸發、共用需求聚合、最大運轉、輸出回授驗證 — **全部留 v1** |
+| 5 | 四個來源專案的實際控制邏輯**要搬上引擎**（parity 驗證＋使用者核准後切換） |
+| 6 | auto/manual 層級：**群組級總開關＋entry 級 D5**（不含 per-裝置 hold） |
+
+## 里程碑
+
+| M | 內容 | 驗收 |
+|---|---|---|
+| M0 | 腳手＋純引擎核心（條件樹／band／edge／duration／動作／群組／驗證／序列化）＋單元測試 | 測試全綠、純模組無 HA 依賴 |
+| M1 | runtime＋讀路徑＋**M8 規則正規化匯入** | 測試機 dry-run＋live 命中驗證、零殘留；M8 規則出現在編輯器 |
+| M2 | 驅動＋安全（D5、cover/switch/fan/service/event 動作、有序序列、最大運轉、回授驗證、共用需求輸出） | 測試機 fixture 驅動驗證 |
+| M3 | 規則編輯卡片（新 repo `uninus-greenhouse-rule-engine-card`） | harness＋測試機 live check |
+| M4 | 四專案搬移（遮陰／補水／風扇／水質 parity） | 每個模式重現來源專案語義 |
+| M5 | 文件＋promotion 路徑（測試機匯出→正式站匯入） | 文件掃描 CLEAN |
+
+細節見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
+
+## 與現有專案的關係
+
+- **基礎**：`uninus-greenhouse-rollup-causal` 的 M8 規則引擎語義；其因果裁決（verdict）邏輯**完全不動** — 本專案是疊加、不是取代。
+- **卡片來源**：自 `uninus-greenhouse-rollup-causal-card` 的 `uninus-greenhouse-rollup-causal-rules-card` 分離。
+- **需求來源**：`uninus-greenhouse-causal-card`（遮陰：遲滯帶／控制群組）、`uninus-water-control`（補水／告警：遲滯帶／共用告警／最大運轉）、`uninus-greenhouse-fan`（風扇：非對稱邏輯／持續時間閘／輸出回授）、`uninus-nutrient-tank`（水質：邊緣觸發／service 佔位符）。
+
+## Repo 慣例
+
+- Commit 英文；文件與 release notes 繁中。
+- 公開 repo：不含正式環境 IP、token、特定實體名稱。
