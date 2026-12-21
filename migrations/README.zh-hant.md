@@ -15,7 +15,7 @@
 | 子項 | 專案 | 狀態 | 引擎改動需求 |
 |---|---|---|---|
 | M4-A | 風扇 `uninus-greenhouse-fan` | 語義驗證✓、規則集✓、parity 待跑 | 無 |
-| M4-B | 水質 `uninus-nutrient-tank` | 語義驗證✓、edge 配對確認✓、規則集待寫 | 無（佔位符差異需文件化） |
+| M4-B | 水質 `uninus-nutrient-tank` | 語義驗證✓、edge 配對確認✓、規則集✓、parity 待跑 | 無（佔位符差異需文件化） |
 | M4-C | 遮陰 `uninus-greenhouse-causal-card` | 語義驗證✓（純卡片、執行在外部 automation） | 無（duration 需從外部 automation 提取） |
 | M4-D | 補水 `uninus-water-control` | 語義驗證✓（含邊界關鍵發現） | **需要**：獨佔閘放行 shared_demand 跨群組聲明 |
 

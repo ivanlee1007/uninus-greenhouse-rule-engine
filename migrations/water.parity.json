@@ -1,0 +1,79 @@
+{
+  "_comment": "M4-B water-quality parity rule set for .223 — group_save payload. Fixtures: ph=input_number.sim_n11_fd477d68cb_ph_source (0..14), ec=input_number.sim_n11_fd477d68cb_ec_source (0..2). Thresholds as literals (core11 current ph 5.5/6.0, ec 0.8/0.9). Edge-triggered alarm/recovery pairs (rising=alarm event, falling=recovery event only) matching nutrient-tank compute_actions edge semantics (engine.py). fire_event = judgment lane (not D5-gated). Edge rules carry no duration (rules.py:341-348); cooldown 0 so every transition fires (parity). Cutover binds real metric sensors + number.core11_* threshold entities instead of literals.",
+  "group": {
+    "id": "",
+    "name": "M4B-water-parity",
+    "enabled": true,
+    "auto_master": true,
+    "rules": [
+      {
+        "name": "ph-alarm",
+        "enabled": true,
+        "trigger": "edge",
+        "edge_direction": "rising",
+        "cooldown": 0,
+        "conditions": {
+          "logic": "any",
+          "children": [
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ph_source", "op": "lt", "target": {"value": 5.5}},
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ph_source", "op": "gt", "target": {"value": 6.0}}
+          ]
+        },
+        "actions": [
+          {"kind": "fire_event", "event_type": "uninus_nutrient_alarm", "data": {"metric": "ph", "state": "alarm"}}
+        ]
+      },
+      {
+        "name": "ph-recovery",
+        "enabled": true,
+        "trigger": "edge",
+        "edge_direction": "falling",
+        "cooldown": 0,
+        "conditions": {
+          "logic": "any",
+          "children": [
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ph_source", "op": "lt", "target": {"value": 5.5}},
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ph_source", "op": "gt", "target": {"value": 6.0}}
+          ]
+        },
+        "actions": [
+          {"kind": "fire_event", "event_type": "uninus_nutrient_recovery", "data": {"metric": "ph", "state": "recovery"}}
+        ]
+      },
+      {
+        "name": "ec-alarm",
+        "enabled": true,
+        "trigger": "edge",
+        "edge_direction": "rising",
+        "cooldown": 0,
+        "conditions": {
+          "logic": "any",
+          "children": [
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ec_source", "op": "lt", "target": {"value": 0.8}},
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ec_source", "op": "gt", "target": {"value": 0.9}}
+          ]
+        },
+        "actions": [
+          {"kind": "fire_event", "event_type": "uninus_nutrient_alarm", "data": {"metric": "ec", "state": "alarm"}}
+        ]
+      },
+      {
+        "name": "ec-recovery",
+        "enabled": true,
+        "trigger": "edge",
+        "edge_direction": "falling",
+        "cooldown": 0,
+        "conditions": {
+          "logic": "any",
+          "children": [
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ec_source", "op": "lt", "target": {"value": 0.8}},
+            {"kind": "compare", "sensor": "input_number.sim_n11_fd477d68cb_ec_source", "op": "gt", "target": {"value": 0.9}}
+          ]
+        },
+        "actions": [
+          {"kind": "fire_event", "event_type": "uninus_nutrient_recovery", "data": {"metric": "ec", "state": "recovery"}}
+        ]
+      }
+    ]
+  }
+}
