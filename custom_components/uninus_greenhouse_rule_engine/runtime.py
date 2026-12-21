@@ -1,0 +1,992 @@
+"""HA-coupled runtime shell (M1) — storage, dispatch, audit, M8 bridge.
+
+The pure semantics live in ``rules`` / ``engine`` / ``engine_runtime``; this
+module is the thin Home Assistant shell that drives them:
+
+- owns the per-entry engine file (``EngineStore`` / ``EngineFile``) and
+  persists it (debounced on fires, immediate on config changes, flushed on
+  unload — the M4 lesson: never lose the tail of a burst);
+- subscribes to every referenced entity (condition sensors, entity targets,
+  exported/adopted threshold surfaces) and dispatches a state change to the
+  AFFECTED groups only (``affected_groups`` — requirement 4);
+- a self-rescheduling convergence tick re-evaluates everything every
+  ``CONVERGENCE_TICK_SECONDS`` — covers missed events and duration/cooldown
+  elapse between events, and reaps user-deleted entities;
+- fire side effects (M1 READ PATH): ring-buffer record + ``rule_fired`` bus
+  event + entity refresh. No device is ever driven — that is M2, behind the
+  D5 switch (``actuation_enabled`` entry option, default OFF);
+- config mutations (group/rule/threshold save/delete, threshold value write,
+  dry run, export/import) for the WS surface, each atomic (validate first,
+  mutate second);
+- the M8 import bridge (decision 1): reads rollup-causal rule storage files
+  and entity-registry unique ids — NEVER their code or state — normalizes
+  through the pure ``m8_import`` layer and installs the result as a
+  storage-only group. Auto-import on setup makes M8 rules appear by default.
+
+Entity coordination follows the v0.4.1 lesson: persistent per-id maps,
+remove/add only what truly changed, a grace window before re-creating an
+entity the user deleted (a freshly added entity is not hass-ready yet, so
+remove+add of a LIVE stable unique_id within one tick races the registry and
+drops it).
+"""
+from __future__ import annotations
+
+import dataclasses
+import logging
+import time
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.storage import Store
+
+from .const import (
+    CONVERGENCE_TICK_SECONDS,
+    CONF_ACTUATION_ENABLED,
+    DOMAIN,
+    EVENT_RULE_FIRED,
+    REBUILD_REFRESH_DELAY,
+    RC_DOMAIN,
+    RC_RULES_KEY_PREFIX,
+    RC_RULES_STORAGE_VERSION,
+    RC_THRESHOLD_KEYS,
+    SAVE_DEBOUNCE_SECONDS,
+)
+from .engine import (
+    build_sensor_index,
+    evaluate_group,
+    group_sensors,
+    new_runtime_entry,
+    rule_level_match,
+)
+from .engine_runtime import (
+    affected_groups,
+    build_record,
+    build_threshold_index,
+    evaluate_entry,
+    group_from_state,
+    install_m8_import,
+    prune_runtime,
+    reset_group_history,
+    resolve_threshold_values,
+    runtime_views,
+    select_m8_imports,
+    serialize_hit,
+    structural_faults,
+    suppressed_hits,
+)
+from .engine_store import EngineFile, EngineStore, GroupState, append_record
+from .m8_import import M8Import, normalize_m8
+from .rules import (
+    parse_engine,
+    rule_lane,
+    serialize_engine,
+    serialize_group,
+    serialize_threshold,
+    validate_engine,
+    validate_group,
+    validate_threshold,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# Shown on sensors/WS so a consumer can see the evaluation model without
+# reading the card source (M8 parity: the executor carried a semantics string).
+SEMANTICS = (
+    "dual-lane: control lane is a first-match firewall (one winner per pass, "
+    "later control matches are shadowed); judgment lane evaluates every rule; "
+    "fires are episode- and cooldown-gated; M1 records and announces only — "
+    "no device is driven until M2 (behind the D5 switch)"
+)
+
+
+class M8Error(Exception):
+    """The M8 bridge could not complete (unreadable storage, bad payload)."""
+
+
+class AdoptedThresholdError(Exception):
+    """A threshold adopted from rollup-causal — written via its own entity."""
+
+
+def engine_threshold_unique_id(entry_id: str, threshold_id: str) -> str:
+    """Stable identity for an engine-owned exported threshold entity (uuid5).
+
+    Same scheme shape as rollup-causal's ``rule_threshold_unique_id`` but
+    under the engine's domain, so the two integrations never collide.
+    """
+    return uuid5(
+        NAMESPACE_URL, f"{DOMAIN}:threshold:{entry_id}:{threshold_id}"
+    ).hex
+
+
+class RuleRuntime:
+    """Per-entry engine shell: file, subscriptions, dispatch, audit, bridge."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry,
+        store: EngineStore, engine_file: EngineFile,
+    ) -> None:
+        self._hass = hass
+        self._entry = entry
+        self._store = store
+        self._file = engine_file
+        self._running = False
+        self._unsub_state: Any = None
+        self._tick_unsub: Any = None
+        self._save_unsub: Any = None
+        self._refresh_unsub: Any = None
+        self._entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(
+            entry.entry_id, {}
+        )
+        self._entry_data["engine_runtime"] = self
+        # Persistent per-id entity maps (v0.4.1 lesson — see _rebuild_entities).
+        self._entry_data.setdefault("rule_entities", {})
+        self._entry_data.setdefault("group_entities", {})
+        self._entry_data.setdefault("fault_entities", {})
+        self._entry_data.setdefault("threshold_entities", {})
+
+    # ----------------------------------------------------------- properties
+    @property
+    def semantics(self) -> str:
+        return SEMANTICS
+
+    @property
+    def actuation_enabled(self) -> bool:
+        """D5 (entry option, default OFF). M1 surfaces it; M2 gates with it."""
+        return bool((self._entry.options or {}).get(CONF_ACTUATION_ENABLED, False))
+
+    @property
+    def groups(self):
+        return [group_from_state(gs) for gs in self._file.groups.values()]
+
+    @property
+    def thresholds(self):
+        return list(self._file.thresholds)
+
+    @property
+    def records(self):
+        return list(self._file.records)
+
+    def group_state(self, group_id: str):
+        return self._file.groups.get(group_id)
+
+    def rule_by_id(self, rule_id: str):
+        for gs in self._file.groups.values():
+            for rule in gs.rules:
+                if rule.id == rule_id:
+                    return rule
+        return None
+
+    def threshold_item(self, threshold_id: str):
+        for item in self._file.thresholds:
+            if item.id == threshold_id:
+                return item
+        return None
+
+    def threshold_value(self, threshold_id: str):
+        item = self.threshold_item(threshold_id)
+        return item.value if item is not None else None
+
+    def referenced_entities(self) -> set:
+        """Every entity the shell watches: condition sensors + entity targets
+        of all groups, plus every threshold surface that carries an entity id
+        (engine-owned exports AND rollup-causal-adopted ones)."""
+        refs: set = set()
+        for group in self.groups:
+            refs |= group_sensors(group)
+        for item in self._file.thresholds:
+            if item.entity_id:
+                refs.add(item.entity_id)
+        return refs
+
+    # ----------------------------------------------------------- lifecycle
+    def async_start(self) -> None:
+        """Subscribe, start the convergence tick, sync views (never fires)."""
+        self._running = True
+        self._rebuild_entities()
+        self._resubscribe()
+        self._schedule_tick()
+        self._entry.async_on_unload(self._stop_tracking)
+        self.evaluate(execute=False)
+
+    def async_stop(self) -> None:
+        """Cancel subscriptions/timers (persistence is flushed separately)."""
+        self._running = False
+        self._stop_tracking()
+
+    async def async_flush(self) -> None:
+        """Persist the current file NOW (M4 lesson: flush before dropping
+        entry data so a reload never loses the tail of a debounce window)."""
+        if self._save_unsub is not None:
+            self._save_unsub()
+            self._save_unsub = None
+        await self._store.async_save(self._file)
+
+    def _stop_tracking(self) -> None:
+        if self._unsub_state is not None:
+            self._unsub_state()
+            self._unsub_state = None
+        if self._tick_unsub is not None:
+            self._tick_unsub()
+            self._tick_unsub = None
+        if self._refresh_unsub is not None:
+            self._refresh_unsub()
+            self._refresh_unsub = None
+
+    # ----------------------------------------------------------- evaluation
+    def _collect_states(self) -> dict:
+        states: dict = {}
+        for entity in self.referenced_entities():
+            state = self._hass.states.get(entity)
+            states[entity] = state.state if state is not None else None
+        return states
+
+    def _threshold_values(self, states: dict) -> dict:
+        return resolve_threshold_values(self._file.thresholds, states)
+
+    def evaluate(self, *, execute: bool, group_ids: set | None = None):
+        """One entry-level pass. ``execute=False`` is the view/config-sync
+        path: bookkeeping refreshes, nothing fires, no records, no events.
+
+        Returns the list of ``(group, evaluation, fires)`` passes.
+        """
+        states = self._collect_states()
+        threshold_values = self._threshold_values(states)
+        now = time.time()
+        groups = self.groups
+        if group_ids is not None:
+            groups = [g for g in groups if g.id in group_ids]
+        passes = evaluate_entry(
+            groups, states, threshold_values, self._file.runtime, now,
+            actuation_enabled=self.actuation_enabled, apply_fire=execute,
+        )
+        side_effects = False
+        for group, evaluation, fires in passes:
+            for hit in fires:
+                self._record_fire(group, hit, now)
+                side_effects = True
+            if execute:
+                for hit in suppressed_hits(
+                    evaluation,
+                    actuation_enabled=self.actuation_enabled,
+                    auto_master=group.auto_master,
+                ):
+                    self._record_suppressed(group, hit, now)
+                    side_effects = True
+        self._refresh_entities()
+        if side_effects:
+            self._schedule_save()
+        return passes
+
+    def _record_fire(self, group, hit, now: float) -> None:
+        """One fire → ring-buffer record + bus event (M8 parity: the audit
+        trail is not gated by D5; only device actuation is, and that is M2)."""
+        row = self._file.runtime.get(hit.rule.id) or {}
+        record = build_record(group, hit, now, row)
+        append_record(self._file.records, record)
+        self._hass.bus.async_fire(
+            EVENT_RULE_FIRED, {"entry_id": self._entry.entry_id, **record}
+        )
+
+    def _record_suppressed(self, group, hit, now: float) -> None:
+        """A cooldown-blocked hit that WOULD have had a side effect → audit
+        record only (no bus event; the ring buffer is the audit trail)."""
+        row = self._file.runtime.get(hit.rule.id) or {}
+        record = build_record(group, hit, now, row, cooldown_skipped=True)
+        append_record(self._file.records, record)
+
+    # ------------------------------------------------------- subscriptions
+    def _resubscribe(self) -> None:
+        if self._unsub_state is not None:
+            self._unsub_state()
+            self._unsub_state = None
+        refs = sorted(self.referenced_entities())
+        if not refs:
+            return
+        self._unsub_state = async_track_state_change_event(
+            self._hass, refs, self._on_state_change
+        )
+
+    def _on_state_change(self, event: Event) -> None:
+        entity = (event.data or {}).get("entity_id")
+        if not entity:
+            return
+        affected = affected_groups(
+            build_sensor_index(self.groups),
+            build_threshold_index(self.groups),
+            self._file.thresholds,
+            entity,
+        )
+        if affected:
+            # Requirement 4: only the groups whose inputs actually moved.
+            self.evaluate(execute=True, group_ids=affected)
+
+    def _schedule_tick(self) -> None:
+        self._tick_unsub = async_call_later(
+            self._hass, CONVERGENCE_TICK_SECONDS, self._on_tick
+        )
+
+    def _on_tick(self, _now) -> None:
+        self._tick_unsub = None
+        if not self._running:
+            return
+        # Convergence net: re-create user-deleted entities, re-evaluate
+        # everything (missed events, duration/cooldown elapse), and keep
+        # threshold entity bindings in sync with the registry.
+        self._reap_dead_entities()
+        self.evaluate(execute=True)
+        self._reconcile_threshold_entity_ids()
+        self._schedule_tick()
+
+    # ----------------------------------------------------------- persistence
+    def _schedule_save(self) -> None:
+        if self._save_unsub is not None:
+            return  # a pending save serializes the CURRENT file — coalesced
+        self._save_unsub = async_call_later(
+            self._hass, SAVE_DEBOUNCE_SECONDS, self._on_save_timer
+        )
+
+    def _on_save_timer(self, _now) -> None:
+        self._save_unsub = None
+        self._hass.async_create_task(self._store.async_save(self._file))
+
+    # ------------------------------------------------- sensor-facing views
+    def snapshot_for(self, rule_id: str):
+        """(matched level, condition snapshots, runtime row) for one rule —
+        recomputed FRESH from live states (result sensors poll; the level is
+        the honest live view, edge/fire state lives in the row counters)."""
+        row = dict(self._file.runtime.get(rule_id) or new_runtime_entry())
+        rule = self.rule_by_id(rule_id)
+        if rule is None:
+            return False, [], row
+        states = self._collect_states()
+        matched, snaps = rule_level_match(
+            rule, states, self._threshold_values(states)
+        )
+        return matched, [dict(s) for s in snaps], row
+
+    def group_view(self, group_id: str):
+        """Live summary for one group (summary/fault sensors + WS)."""
+        gs = self._file.groups.get(group_id)
+        if gs is None:
+            return None
+        group = group_from_state(gs)
+        states = self._collect_states()
+        threshold_values = self._threshold_values(states)
+        rules = []
+        matched_count = 0
+        enabled_count = 0
+        for rule in group.rules:
+            matched, _ = rule_level_match(rule, states, threshold_values)
+            row = self._file.runtime.get(rule.id) or {}
+            if rule.enabled:
+                enabled_count += 1
+                if matched:
+                    matched_count += 1
+            rules.append({
+                "id": rule.id,
+                "name": rule.name,
+                "enabled": rule.enabled,
+                "lane": rule_lane(rule),
+                "trigger": rule.trigger,
+                "matched": matched,
+                "last_fired": row.get("last_fired"),
+                "fired_count": row.get("fired_count", 0),
+            })
+        return {
+            "group_id": group.id,
+            "name": group.name,
+            "enabled": group.enabled,
+            "auto_master": group.auto_master,
+            "rules": rules,
+            "matched": matched_count,
+            "enabled_count": enabled_count,
+            "referenced_sensors": sorted(group_sensors(group)),
+            "faults": self.faults_for(group.id),
+            "actuation_enabled": self.actuation_enabled,
+        }
+
+    def faults_for(self, group_id: str) -> list:
+        gs = self._file.groups.get(group_id)
+        if gs is None:
+            return []
+        # The ENTITY REGISTRY is the existence truth — the state machine
+        # misses entities of unloaded integrations (boot-time false faults)
+        # and an unavailable entity is a runtime state, not a structural one.
+        known = set(er.async_get(self._hass).async_entities)
+        return structural_faults(
+            group_from_state(gs), self._file.thresholds, known
+        )
+
+    # ------------------------------------------------------ config mutations
+    def save_group(self, raw: dict):
+        """Upsert one group (atomic: validate_group first, mutate second).
+
+        Rule content or the enabled flag changed → episode history resets so
+        a stale episode can neither suppress nor surprise-fire (the audit
+        counters survive; ``reset_group_history`` semantics, stage 1).
+        """
+        group = validate_group(raw)
+        gid = group.id
+        old = self._file.groups.get(gid)
+        gs = GroupState(
+            group_id=gid,
+            name=group.name,
+            enabled=group.enabled,
+            auto_master=group.auto_master,
+            rules=list(group.rules),
+        )
+        self._file.groups[gid] = gs
+        if old is None or old.rules != gs.rules or old.enabled != gs.enabled:
+            reset_group_history(self._file.runtime, group)
+        self._prune_runtime()
+        self._after_structure_change()
+        return group
+
+    def delete_group(self, group_id: str) -> bool:
+        if group_id not in self._file.groups:
+            return False
+        del self._file.groups[group_id]
+        # A deleted M8-imported group dismisses its source entry so the
+        # auto-import never resurrects it (decision 1: delete is final until
+        # the user imports explicitly again).
+        imported = (self._file.m8 or {}).get("imported") or {}
+        for rc_entry_id, marker in list(imported.items()):
+            if (marker or {}).get("group_id") == group_id:
+                dismissed = self._file.m8.setdefault("dismissed", [])
+                if rc_entry_id not in dismissed:
+                    dismissed.append(rc_entry_id)
+        self._prune_runtime()
+        self._after_structure_change()
+        return True
+
+    def set_group_flag(self, group_id: str, *, enabled=None, auto_master=None):
+        """Toggle a group flag; returns the updated GroupState (or None)."""
+        gs = self._file.groups.get(group_id)
+        if gs is None:
+            return None
+        if enabled is not None:
+            gs.enabled = bool(enabled)
+            if gs.enabled:
+                # Re-enable → fresh episodes (stage-1 reset semantics).
+                reset_group_history(self._file.runtime, group_from_state(gs))
+        if auto_master is not None:
+            gs.auto_master = bool(auto_master)
+        self._after_structure_change()
+        return gs
+
+    def save_thresholds(self, items_raw: list) -> list:
+        """Replace the threshold list (atomic: validate every item first).
+
+        ``entity_id`` is SERVER-OWNED: the card cannot forge or drop a
+        binding. An existing binding survives a round-trip that omits it; a
+        new item starts unbound (the runtime reconciles it once the number
+        entity exists); un-exporting an engine-owned threshold clears its
+        binding so the stored value is the source again.
+        """
+        items = [validate_threshold(t) for t in items_raw]
+        existing = {t.id: t for t in self._file.thresholds}
+        merged = []
+        for item in items:
+            old = existing.get(item.id)
+            if old is not None and old.entity_id:
+                if item.exported or self._is_adopted(old):
+                    # Keep the server-owned binding (reconciled engine entity
+                    # or rc-adopted surface).
+                    item = dataclasses.replace(item, entity_id=old.entity_id)
+                else:
+                    # Un-exported engine-owned threshold → drop the binding.
+                    item = dataclasses.replace(item, entity_id="")
+            else:
+                item = dataclasses.replace(item, entity_id="")
+            merged.append(item)
+        self._file.thresholds = merged
+        self._after_structure_change()
+        return merged
+
+    def set_threshold_value(self, threshold_id: str, value: float) -> float:
+        """Clamp + persist + re-evaluate the groups referencing it (M8
+        semantics: a threshold write behaves like a sensor change).
+
+        An ADOPTED threshold (entity owned by rollup-causal) is refused —
+        its own entity is the write surface, keeping rc the source of truth.
+        """
+        item = self.threshold_item(threshold_id)
+        if item is None:
+            raise KeyError(f"unknown threshold {threshold_id}")
+        if self._is_adopted(item):
+            raise AdoptedThresholdError(
+                "threshold is adopted from rollup-causal — write via its own "
+                "number entity"
+            )
+        clamped = item.clamp(float(value))
+        self._file.thresholds = [
+            dataclasses.replace(t, value=clamped) if t.id == threshold_id else t
+            for t in self._file.thresholds
+        ]
+        item = self.threshold_item(threshold_id)
+        entity = self._entry_data.get("threshold_entities", {}).get(threshold_id)
+        if entity is not None and entity.hass is not None:
+            # Push the new value into the engine's own number entity BEFORE
+            # evaluating: resolution reads entity state, so the state machine
+            # must already carry it or the pass would see the old value.
+            entity.async_write_ha_state()
+        elif item is not None and item.entity_id:
+            # Bound surface is gone — drop the stale binding so the stored
+            # value is the source again (resolve would read a dead entity).
+            self._file.thresholds = [
+                dataclasses.replace(t, entity_id="") if t.id == threshold_id
+                else t
+                for t in self._file.thresholds
+            ]
+        affected = set(build_threshold_index(self.groups).get(threshold_id, ()))
+        self.evaluate(execute=True, group_ids=affected)
+        self._schedule_save()
+        return clamped
+
+    def records_list(self, limit: int = 100, flt: str | None = None) -> list:
+        """Newest-first ring-buffer records. ``flt``: None | hits | suppressed."""
+        recs = list(reversed(self._file.records))
+        if flt == "hits":
+            recs = [r for r in recs if not r.get("cooldown_skipped")]
+        elif flt == "suppressed":
+            recs = [r for r in recs if r.get("cooldown_skipped")]
+        return recs[: max(1, int(limit))]
+
+    def dry_run(self, rules_raw: list | None = None, group_id: str = "") -> dict:
+        """Side-effect-free evaluation (WS rules_test): current states, real
+        gate views, candidate or existing group rules. Nothing is recorded,
+        fired or persisted."""
+        if rules_raw is not None:
+            group = validate_group(
+                {"id": "dry-run", "name": "Dry run", "rules": rules_raw}
+            )
+        else:
+            gs = self._file.groups.get(group_id or "")
+            if gs is None:
+                raise KeyError(f"unknown group {group_id}")
+            group = group_from_state(gs)
+        states = self._collect_states()
+        threshold_values = self._threshold_values(states)
+        prev, since, last = runtime_views(self._file.runtime)
+        evaluation = evaluate_group(
+            group, states, threshold_values,
+            actuation_enabled=self.actuation_enabled,
+            prev=prev, duration_since=since, last_fired=last,
+            now=time.time(),
+        )
+        return {
+            "group_id": group.id,
+            "hits": [
+                serialize_hit(
+                    hit,
+                    actuation_enabled=self.actuation_enabled,
+                    auto_master=group.auto_master,
+                )
+                for hit in evaluation.hits
+            ],
+            "levels": dict(evaluation.levels),
+        }
+
+    def export_payload(self) -> dict:
+        return serialize_engine(
+            self.groups, self._file.thresholds,
+            exported_at=time.time(), source_entry=self._entry.title,
+        )
+
+    def import_payload(self, payload: dict) -> dict:
+        """Atomic replacement (WS engine_import): parse + validate the whole
+        envelope BEFORE mutating anything.
+
+        Entity-id hygiene: a binding is kept only when THIS instance's
+        registry confirms it as the engine's own entity for the same
+        threshold id. Cross-instance exports and rollup-causal adoptions are
+        cleared and re-reconciled (M8 adoption is restored by an explicit
+        ``m8_import`` — the WS command force-imports even when marked).
+        """
+        groups, thresholds = parse_engine(payload)
+        validate_engine(groups, thresholds)
+        registry = er.async_get(self._hass)
+        cleaned = []
+        for item in thresholds:
+            if item.entity_id:
+                reg_entry = registry.async_get(item.entity_id)
+                engine_owned = (
+                    reg_entry is not None
+                    and reg_entry.platform == DOMAIN
+                    and reg_entry.unique_id
+                    == engine_threshold_unique_id(self._entry.entry_id, item.id)
+                )
+                if not engine_owned:
+                    item = dataclasses.replace(item, entity_id="")
+            cleaned.append(item)
+        self._file.groups = {
+            g.id: GroupState(
+                group_id=g.id, name=g.name, enabled=g.enabled,
+                auto_master=g.auto_master, rules=list(g.rules),
+            )
+            for g in groups
+        }
+        self._file.thresholds = cleaned
+        # Imported content is new content → every group starts with fresh
+        # episodes (stale rows would neither suppress nor fire meaningfully).
+        for group in groups:
+            reset_group_history(self._file.runtime, group)
+        self._prune_runtime()
+        self._after_structure_change()
+        return {"groups": len(groups), "thresholds": len(cleaned)}
+
+    def _prune_runtime(self) -> None:
+        live = {r.id for gs in self._file.groups.values() for r in gs.rules}
+        prune_runtime(self._file.runtime, live)
+
+    def _after_structure_change(self) -> None:
+        """Shared tail of every config mutation: resubscribe (refs may have
+        moved), rebuild entities, sync views WITHOUT firing, persist."""
+        self._resubscribe()
+        self._rebuild_entities()
+        self.evaluate(execute=False)
+        self._schedule_save()
+
+    # ------------------------------------------------- WS-facing projections
+    def groups_payload(self) -> list:
+        """Serialized groups + per-rule runtime rows + live matched flags —
+        everything the rule editor needs in one round-trip."""
+        states = self._collect_states()
+        threshold_values = self._threshold_values(states)
+        out = []
+        for gs in self._file.groups.values():
+            group = group_from_state(gs)
+            payload = serialize_group(group)
+            runtime: dict = {}
+            matched: dict = {}
+            for rule in group.rules:
+                runtime[rule.id] = dict(
+                    self._file.runtime.get(rule.id) or {}
+                )
+                level, _ = rule_level_match(rule, states, threshold_values)
+                matched[rule.id] = level
+            payload["runtime"] = runtime
+            payload["matched"] = matched
+            out.append(payload)
+        return out
+
+    def threshold_views(self) -> list:
+        """Serialized thresholds + ownership flags for the card/WS."""
+        out = []
+        for item in self._file.thresholds:
+            data = serialize_threshold(item)
+            adopted = self._is_adopted(item)
+            data["adopted"] = adopted
+            data["engine_owned"] = bool(item.exported) and not adopted
+            out.append(data)
+        return out
+
+    def runtime_snapshot(self) -> dict:
+        """Per-rule bookkeeping rows (copies) for the WS surface."""
+        return {rid: dict(row) for rid, row in self._file.runtime.items()}
+
+    # ---------------------------------------------------------- M8 bridge
+    async def m8_scan(self) -> list:
+        """Candidate rollup-causal entries with their M8 rule counts."""
+        candidates = []
+        for rc_entry in self._hass.config_entries.async_entries(RC_DOMAIN):
+            data = await self._read_rc_rules(rc_entry.entry_id)
+            rules = (data or {}).get("rules") or []
+            candidates.append({
+                "entry_id": rc_entry.entry_id,
+                "title": rc_entry.title,
+                "rule_count": len(rules) if isinstance(rules, list) else 0,
+            })
+        return candidates
+
+    async def m8_auto_import(self) -> list:
+        """Decision 1: M8 rules appear BY DEFAULT after install — import every
+        eligible rc entry (not yet imported, not dismissed). Best effort: a
+        bridge failure is logged, never fatal to setup."""
+        try:
+            candidates = await self.m8_scan()
+            selected = select_m8_imports(candidates, self._file.m8)
+            results = []
+            for cand in selected:
+                results.append(await self.m8_import(cand["entry_id"]))
+            return results
+        except Exception:  # noqa: BLE001 — setup must never die on the bridge
+            _LOGGER.warning("M8 auto-import failed", exc_info=True)
+            return []
+
+    async def m8_import(self, rc_entry_id: str, *, group_name: str | None = None) -> dict:
+        """Import one rollup-causal entry (FORCE: explicit user action
+        overrides imported/dismissed markers; install updates in place)."""
+        data = await self._read_rc_rules(rc_entry_id)
+        if data is None:
+            raise M8Error(
+                f"rollup-causal rules storage for {rc_entry_id} is unreadable"
+            )
+        rules_raw = data.get("rules") or []
+        thresholds_raw = data.get("thresholds") or []
+        builtin_entities = self._rc_builtin_entities(rc_entry_id)
+        result = normalize_m8(
+            rules_raw, thresholds_raw,
+            builtin_entities=builtin_entities,
+            group_name=group_name or f"M8：{self._rc_title(rc_entry_id)}",
+        )
+        result = self._adopt_rc_thresholds(rc_entry_id, result)
+        gs = install_m8_import(self._file, rc_entry_id, result, time.time())
+        self._after_structure_change()
+        return {
+            "rc_entry_id": rc_entry_id,
+            "group_id": gs.group_id,
+            "rules": len(gs.rules),
+            "thresholds": len(result.thresholds),
+            "warnings": list(result.warnings),
+        }
+
+    async def _read_rc_rules(self, rc_entry_id: str):
+        store = Store(
+            self._hass, RC_RULES_STORAGE_VERSION,
+            f"{RC_RULES_KEY_PREFIX}{rc_entry_id}",
+        )
+        try:
+            data = await store.async_load()
+        except Exception:
+            _LOGGER.warning(
+                "Could not read rollup-causal rules storage for %s",
+                rc_entry_id, exc_info=True,
+            )
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _rc_builtin_entities(self, rc_entry_id: str) -> dict:
+        """builtin:<key> → this instance's rollup-causal number entity for
+        each of the six verdict threshold keys (registry unique-id lookup)."""
+        registry = er.async_get(self._hass)
+        out: dict = {}
+        for key in RC_THRESHOLD_KEYS:
+            uid = uuid5(
+                NAMESPACE_URL, f"{RC_DOMAIN}:threshold:{rc_entry_id}:{key}"
+            ).hex
+            entity_id = registry.async_get_entity_id("number", RC_DOMAIN, uid)
+            if entity_id:
+                out[key] = entity_id
+        return out
+
+    def _adopt_rc_thresholds(self, rc_entry_id: str, result: M8Import) -> M8Import:
+        """Point each imported M8 threshold at rollup-causal's OWN number
+        entity when the registry confirms it — imported rules then read the
+        live rc value, and the engine creates no duplicate surface."""
+        registry = er.async_get(self._hass)
+        adopted = []
+        for item in result.thresholds:
+            uid = uuid5(
+                NAMESPACE_URL,
+                f"{RC_DOMAIN}:rule_threshold:{rc_entry_id}:{item.id}",
+            ).hex
+            entity_id = registry.async_get_entity_id("number", RC_DOMAIN, uid)
+            if entity_id:
+                item = dataclasses.replace(item, entity_id=entity_id)
+            adopted.append(item)
+        return dataclasses.replace(result, thresholds=tuple(adopted))
+
+    def _rc_title(self, rc_entry_id: str) -> str:
+        for rc_entry in self._hass.config_entries.async_entries(RC_DOMAIN):
+            if rc_entry.entry_id == rc_entry_id:
+                return rc_entry.title
+        return rc_entry_id
+
+    def _is_adopted(self, item) -> bool:
+        """True when the item's entity belongs to rollup-causal (a non-engine
+        platform). A dangling id (registry entry gone) is NOT adopted — the
+        reconcile/rebuild path re-creates or clears it."""
+        if not item.entity_id:
+            return False
+        reg_entry = er.async_get(self._hass).async_get(item.entity_id)
+        if reg_entry is None:
+            return False
+        return reg_entry.platform != DOMAIN
+
+    def _is_engine_owned(self, item) -> bool:
+        """True when the item's entity_id is confirmed in THIS registry as
+        the engine's own number entity for this threshold id."""
+        if not item.entity_id or not item.exported:
+            return False
+        reg_entry = er.async_get(self._hass).async_get(item.entity_id)
+        if reg_entry is None:
+            return False
+        return (
+            reg_entry.platform == DOMAIN
+            and reg_entry.unique_id
+            == engine_threshold_unique_id(self._entry.entry_id, item.id)
+        )
+
+    # ------------------------------------------------------ entity rebuild
+    def _rebuild_entities(self) -> None:
+        """Reconcile dynamic entities against the live rule/group/threshold
+        sets. Persistent per-id maps (v0.4.1 lesson: remove+add of a LIVE
+        stable unique_id within one tick races the entity registry and drops
+        it) — an existing entity is KEPT; only genuinely new ids are added
+        and dead ids removed. A desired id mapped to a hass-less entity past
+        the grace window (the user deleted it) is re-created. Platforms
+        register their add callbacks in entry_data."""
+        added = 0
+        # --- rule result sensors (one per rule, all groups)
+        desired_rules = {
+            r.id: (gs.group_id, r)
+            for gs in self._file.groups.values()
+            for r in gs.rules
+        }
+        added += self._reconcile_map(
+            self._entry_data["rule_entities"], desired_rules,
+            lambda payload: self._make_rule_sensor(*payload),
+            self._entry_data.get("rule_add_entities"), "rule entity",
+        )
+        # --- group summaries + fault binary sensors (one per group)
+        desired_groups = {gid: gid for gid in self._file.groups}
+        added += self._reconcile_map(
+            self._entry_data["group_entities"], desired_groups,
+            lambda gid: self._make_group_sensor(gid),
+            self._entry_data.get("group_add_entities"), "group entity",
+        )
+        added += self._reconcile_map(
+            self._entry_data["fault_entities"], desired_groups,
+            lambda gid: self._make_fault_sensor(gid),
+            self._entry_data.get("fault_add_entities"), "fault entity",
+        )
+        # --- exported-threshold number entities (engine-owned only; an
+        #     adopted rollup-causal entity is its own surface — never
+        #     duplicated)
+        desired_thr = {
+            t.id: t.id for t in self._file.thresholds
+            if t.exported and not self._is_adopted(t)
+        }
+        added += self._reconcile_map(
+            self._entry_data["threshold_entities"], desired_thr,
+            lambda tid: self._make_threshold_number(tid),
+            self._entry_data.get("threshold_add_entities"), "threshold entity",
+        )
+        self._reconcile_threshold_entity_ids()
+        if added:
+            self._schedule_deferred_refresh()
+
+    def _reconcile_map(self, mapping: dict, desired: dict, factory,
+                       add_cb, label: str) -> int:
+        """Reconcile one persistent per-id entity map. Returns the number of
+        entities added (so the caller can defer a refresh only when the set
+        actually grew)."""
+        now = time.monotonic()
+        added = 0
+        for key in list(mapping):
+            ent = mapping[key]
+            if key not in desired:
+                mapping.pop(key)
+                if ent.hass is not None:
+                    try:
+                        ent.async_remove()
+                    except Exception:  # noqa: BLE001 — registry races survive
+                        _LOGGER.debug("Could not remove stale %s %s", label, key)
+            elif (
+                ent.hass is None
+                and now - getattr(ent, "_engine_added_mono", 0.0)
+                > REBUILD_REFRESH_DELAY
+            ):
+                # User deleted it (or it never became ready) beyond the grace
+                # window → drop the stale mapping so it is re-created below.
+                # The registry entry is already gone, so this is race-free.
+                mapping.pop(key)
+        if add_cb is not None:
+            new = []
+            for key, payload in desired.items():
+                if key not in mapping:
+                    ent = factory(payload)
+                    ent._engine_added_mono = now
+                    mapping[key] = ent
+                    new.append(ent)
+            if new:
+                add_cb(new)
+                added = len(new)
+        return added
+
+    def _make_rule_sensor(self, group_id: str, rule):
+        from .sensor import RuleResultSensor
+        return RuleResultSensor(self._entry, self, group_id, rule)
+
+    def _make_group_sensor(self, group_id: str):
+        from .sensor import GroupSummarySensor
+        return GroupSummarySensor(self._entry, self, group_id)
+
+    def _make_fault_sensor(self, group_id: str):
+        from .binary_sensor import GroupFaultSensor
+        return GroupFaultSensor(self._entry, self, group_id)
+
+    def _make_threshold_number(self, threshold_id: str):
+        from .number import EngineThresholdNumber
+        return EngineThresholdNumber(self._entry, self, threshold_id)
+
+    def _reap_dead_entities(self) -> None:
+        """On the convergence tick, re-create mapped entities the user deleted
+        (hass is None beyond the grace window). Cheap when nothing is dead."""
+        now = time.monotonic()
+        for key in (
+            "rule_entities", "group_entities", "fault_entities",
+            "threshold_entities",
+        ):
+            for ent in list(self._entry_data.get(key, {}).values()):
+                if (
+                    ent.hass is None
+                    and now - getattr(ent, "_engine_added_mono", 0.0)
+                    > REBUILD_REFRESH_DELAY
+                ):
+                    self._rebuild_entities()
+                    return
+
+    def _reconcile_threshold_entity_ids(self) -> None:
+        """Keep each engine-owned export's entity_id in sync with the
+        registry: fill it when the number entity exists, clear it when the
+        bound entity is gone (so the stored value is the source again).
+        Adopted (rollup-causal) bindings are left untouched."""
+        registry = er.async_get(self._hass)
+        changed = False
+        for index, item in enumerate(self._file.thresholds):
+            if not item.exported or self._is_adopted(item):
+                continue
+            uid = engine_threshold_unique_id(self._entry.entry_id, item.id)
+            entity_id = registry.async_get_entity_id("number", DOMAIN, uid)
+            if entity_id and entity_id != item.entity_id:
+                self._file.thresholds[index] = dataclasses.replace(
+                    item, entity_id=entity_id
+                )
+                changed = True
+            elif not entity_id and item.entity_id:
+                # Bound surface is gone — drop the stale id.
+                self._file.thresholds[index] = dataclasses.replace(
+                    item, entity_id=""
+                )
+                changed = True
+        if changed:
+            self._schedule_save()
+
+    def _schedule_deferred_refresh(self) -> None:
+        if self._refresh_unsub is not None:
+            self._refresh_unsub()
+        self._refresh_unsub = async_call_later(
+            self._hass, REBUILD_REFRESH_DELAY, self._deferred_refresh
+        )
+
+    def _deferred_refresh(self, _now) -> None:
+        self._refresh_unsub = None
+        self._refresh_entities()
+
+    def _refresh_entities(self) -> None:
+        for key in (
+            "rule_entities", "group_entities", "fault_entities",
+            "threshold_entities",
+        ):
+            for entity in self._entry_data.get(key, {}).values():
+                if entity.hass is not None:
+                    entity.async_write_ha_state()
+        feed = self._entry_data.get("feed_sensor")
+        if feed is not None and feed.hass is not None:
+            feed.async_write_ha_state()

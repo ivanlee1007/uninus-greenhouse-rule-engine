@@ -54,7 +54,7 @@
 純卡片、**無後端**。光照 sensor 對比 `threshold_open`／`threshold_close` 兩個 input_number entity。
 
 - **遲滯**：與順序無關的邊界（取配對的 min/max）；低於低界＝綠（可開遮陰）、高於高界＝紅、其間＝琥珀維持。→ 引擎的 band 條件。
-- `groups`：每組＝一條獨立控制迴路（自帶 light_sensor／門檻／automation／covers）；空白欄位繼承全域。→ 引擎的規則群組／subentry。
+- `groups`：每組＝一條獨立控制迴路（自帶 light_sensor／門檻／automation／covers）；空白欄位繼承全域。→ 引擎的規則群組（儲存物件，見 §4.1）。
 - 可拖曳的門檻握把寫回該組自己的 input_number（僅管理員、僅在連線時）。
 - 唯讀：絕不驅動 covers；標題列的「自動」pill 切換 automation entity。因果鏈由 automation 的 `last_triggered` 推導。
 - `src/model.js` 的 device_type resolver 模式＝擴展點（現在遮陰；未來捲揚／風扇／天窗）。
@@ -124,7 +124,7 @@
 ### 4.1 核心物件
 
 - **Entry** ＝ 一座溫室（或一個控制域）。
-- **Subentry ＝ 群組**（風扇群組／遮陰／捲揚／補水／告警…）。每群組有獨立規則、auto/manual 總開關、獨立評估。
+- **群組＝儲存物件**（風扇群組／遮陰／捲揚／補水／告警…），**非 config subentry**（實作決策：M8 預設匯入需要純 storage 寫入、避開 registry 競態；卡片即編輯器；entity 清理沿用 persistent-map＋顯式 async_remove 模式）。每群組有獨立規則、auto\/manual 總開關、獨立評估；id 為自有 uuid，不依名稱／索引。
 - 群組含**有序 Rules**。Rule ＝ 條件＋邏輯＋觸發＋時間閘＋動作序列＋cooldown 等。
 - **sensor→群組索引**：某感測器變動時，只重算有該感測器參與的群組（需求 4）；另加低頻 polling 收斂漏掉的事件／entity 異動（與 rollup-causal 反應式刷新相同模式）。
 
@@ -257,7 +257,7 @@
 | M | 內容 | 驗收 |
 |---|---|---|
 | **M0** 腳手＋純核心 | 新 repo 腳手架；純引擎模組（condition tree／band／edge／duration／動作／群組／驗證／序列化）＋單元測試；M8 語義當子集合移植 | pytest／node 全綠、純模組無 HA imports（flat-import 慣例） |
-| **M1** runtime＋讀路徑＋M8 匯入 | entry／群組 flows、儲存、sensor→群組索引、雙軌評估、result/summary/feed/故障 entities、門檻匯出→number entity、WS 指令；**M8 規則正規化匯入**（決策 1，安裝後預設出現） | 測試機拋棄式 entry：dry-run＋live 命中驗證、零殘留；M8 規則出現在編輯器 |
+| **M1** runtime＋讀路徑＋M8 匯入 | entry flow（群組為儲存物件、無 subentry flow）、options flow（D5）、儲存、sensor→群組索引、雙軌評估、result/summary/feed/故障 entities、門檻匯出→number entity、WS 指令；**M8 規則正規化匯入**（決策 1，安裝後預設出現） | 測試機拋棄式 entry：dry-run＋live 命中驗證、零殘留；M8 規則出現在編輯器 |
 | **M2** 驅動＋安全 | D5、動作種類（cover/switch/fan/service/event）、有序序列、cooldown/duration/max-runtime/回授驗證、獨佔、群組 auto/manual、共用需求輸出、動作狀態記錄 | 測試機 fixture 驅動 cover/switch；回授＋截止驗證；manual 暫停控制 |
 | **M3** 卡片 | 新卡片 repo、五分頁、建構器、範本、匯出面板、M8 匯入規則的顯示 | file:// harness＋測試機 iframe live check；使用者 UI 走查 |
 | **M4** 四專案搬移 | 把遮陰／補水／風扇／水質邏輯編成引擎規則集，在測試機 fixture 上跑 parity（見 §7） | 每個模式重現來源專案語義（parity 表）；使用者核准切換 |

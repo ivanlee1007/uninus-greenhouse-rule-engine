@@ -1,0 +1,24 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "設定規則引擎",
+        "description": "命名這個規則引擎執行個體。規則群組是儲存物件，於安裝完成後由配套卡片編輯；若已安裝 rollup-causal 整合，其 M8 規則會自動匯入。",
+        "data": {
+          "name": "執行個體名稱"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "規則引擎選項",
+        "description": "D5 開關控制是否允許驅動設備（M2 生效）。M1 為讀取路徑：規則僅記錄與廣播——絕不驅動任何設備。",
+        "data": {
+          "actuation_enabled": "允許驅動設備（D5 開關）"
+        }
+      }
+    }
+  }
+}

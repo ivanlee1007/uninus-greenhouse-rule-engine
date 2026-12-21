@@ -1,0 +1,24 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up a rule engine",
+        "description": "Name this rule-engine instance. Rule groups are storage objects edited from the companion card after setup; rollup-causal M8 rules are imported automatically when that integration is present.",
+        "data": {
+          "name": "Instance name"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Rule engine options",
+        "description": "The D5 switch controls whether devices may be driven (effective in M2). M1 is the read path: rules record and announce only — no device is ever actuated.",
+        "data": {
+          "actuation_enabled": "Allow device actuation (D5 switch)"
+        }
+      }
+    }
+  }
+}

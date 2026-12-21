@@ -1,7 +1,171 @@
-"""UNiNUS Greenhouse Rule Engine — universal greenhouse rule engine.
+"""The UNiNUS Greenhouse Rule Engine integration (M1 read path).
 
-M0 ships the pure engine core (``const`` / ``rules`` / ``engine`` /
-``m8_import``) with unit tests only; runtime wiring (config flow, storage,
-WebSocket surface, entities) lands in M1. Pure modules never import
-Home Assistant, so the whole semantics core is testable without HA.
+One config entry = one rule-engine instance. Setup order matters:
+
+1. load the per-entry engine file (corrupt/missing → empty, never fatal);
+2. build the RuleRuntime shell and publish it in ``hass.data`` BEFORE the
+   platforms forward (sensor/number/binary_sensor read it at setup);
+3. forward the platforms — they register their add-callbacks in entry_data;
+4. ``runtime.async_start()`` — rebuild entities, subscribe, start the
+   convergence tick, sync views WITHOUT firing;
+5. register the WS commands once per HA instance (hass-level flag; the
+   commands are entry-bound by payload and admin-only);
+6. M8 auto-import (decision 1): eligible rollup-causal entries appear by
+   default — best effort, never fatal to setup;
+7. update listener: options-only changes (the D5 switch) refresh entities
+   in place; data changes reload the entry.
+
+Unload flushes the engine file BEFORE dropping entry data (the M4 lesson:
+a reload must never lose the tail of a debounce window).
 """
+from __future__ import annotations
+
+import logging
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+
+from . import engine_ws
+from .const import DOMAIN
+from .engine_store import EngineStore
+from .runtime import RuleRuntime
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.NUMBER,
+    Platform.BINARY_SENSOR,
+]
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up one rule-engine config entry."""
+    store = EngineStore(hass, entry.entry_id)
+    engine_file = await store.async_load()
+
+    # Publish the runtime shell before the platforms forward: their setup
+    # functions read ``hass.data[DOMAIN][entry_id]["engine_runtime"]``.
+    runtime = RuleRuntime(hass, entry, store, engine_file)
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    entry_data["_snapshot"] = _entry_shape(entry)
+
+    if PLATFORMS:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Subscriptions + tick + initial view sync (never fires on setup).
+    runtime.async_start()
+
+    _register_engine_ws(hass)
+
+    # Decision 1: M8 rules appear BY DEFAULT after install. Best effort —
+    # a bridge failure is logged, never fatal to setup.
+    imported = await runtime.m8_auto_import()
+    if imported:
+        _LOGGER.info(
+            "Auto-imported M8 rules from rollup-causal: %s",
+            ", ".join(
+                f"{item['rc_entry_id']}→{item['group_id']}"
+                f" ({item['rules']} rules)"
+                for item in imported
+            ),
+        )
+
+    entry.async_on_unload(entry.add_update_listener(_async_handle_entry_update))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a config entry — flush persistence before dropping data."""
+    ok = True
+    if PLATFORMS:
+        ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
+    runtime = data.get("engine_runtime")
+    if runtime is not None:
+        runtime.async_stop()
+        try:
+            await runtime.async_flush()
+        except Exception:
+            _LOGGER.warning(
+                "Could not flush engine file for entry %s",
+                entry.entry_id, exc_info=True,
+            )
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return ok
+
+
+def _register_engine_ws(hass: HomeAssistant) -> None:
+    """Register the engine WS commands once per HA instance (idempotent).
+
+    Commands are entry-bound by message payload (``entry_id``) and
+    admin-only (``@require_admin``); re-registering per entry would raise,
+    so a hass-level flag guards the first registration.
+    """
+    root = hass.data.setdefault(DOMAIN, {})
+    if root.get("_engine_ws_registered"):
+        return
+    root["_engine_ws_registered"] = True
+    from homeassistant.components import websocket_api
+
+    for command in (
+        engine_ws.ws_groups_list,
+        engine_ws.ws_group_save,
+        engine_ws.ws_group_delete,
+        engine_ws.ws_group_set,
+        engine_ws.ws_rules_test,
+        engine_ws.ws_thresholds_list,
+        engine_ws.ws_thresholds_save,
+        engine_ws.ws_thresholds_set_value,
+        engine_ws.ws_records_list,
+        engine_ws.ws_engine_export,
+        engine_ws.ws_engine_import,
+        engine_ws.ws_m8_scan,
+        engine_ws.ws_m8_import,
+    ):
+        websocket_api.async_register_command(hass, command)
+
+
+async def _async_handle_entry_update(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Refresh in place for options-only changes; reload for data changes.
+
+    The D5 switch (options) is read live by the runtime, so rewriting
+    entity state is enough — reloading would tear entities down
+    mid-automation for a flag that gates nothing in M1. Data changes
+    (rename) reload so the platforms re-create entities for the new title.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
+    snapshot = entry_data.get("_snapshot")
+    current = _entry_shape(entry)
+    runtime = entry_data.get("engine_runtime")
+    if (
+        snapshot is not None
+        and snapshot[0] == current[0]
+        and runtime is not None
+    ):
+        # Options-only: sync views and rewrite entity state in place.
+        entry_data["_snapshot"] = current
+        runtime.evaluate(execute=False)
+        for key in (
+            "rule_entities", "group_entities", "fault_entities",
+            "threshold_entities",
+        ):
+            for entity in entry_data.get(key, {}).values():
+                if entity.hass is None:
+                    continue
+                refresh = getattr(entity, "refresh_from_options", None)
+                if refresh is not None:
+                    refresh()
+                else:
+                    entity.async_write_ha_state()
+        return
+    hass.config_entries.async_schedule_reload(entry.entry_id)
+
+
+def _entry_shape(entry: ConfigEntry) -> tuple:
+    """(data, options) — what the update listener diffs. No subentries:
+    groups are storage-only objects (decision 14)."""
+    return (dict(entry.data or {}), dict(entry.options or {}))
