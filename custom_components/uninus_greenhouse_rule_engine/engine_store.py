@@ -68,7 +68,7 @@ except ImportError:  # flat import — unit tests exercise the pure functions
 
 _LOGGER = logging.getLogger(__name__)
 
-ENGINE_STORAGE_VERSION = 1
+ENGINE_STORAGE_VERSION = 2
 STORAGE_KEY_PREFIX = f"{DOMAIN}_store_"
 # Ring-buffer cap for hit records (the card's 紀錄 tab). Firing is
 # episode/cooldown-gated, so growth is slow; 200 records ≈ 60 KB.
@@ -103,6 +103,9 @@ class EngineFile:
     runtime: dict = field(default_factory=dict)
     records: list = field(default_factory=list)
     m8: dict = field(default_factory=lambda: {"imported": {}, "dismissed": []})
+    # M2-E: shared-demand aggregates — target entity → {demand_on, armed,
+    # members, suppressed_reported}. Leniently parsed like runtime rows.
+    demands: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -191,6 +194,42 @@ def _parse_records(raw: Any) -> list[dict]:
     return [r for r in raw if isinstance(r, dict)]
 
 
+def _normalize_demand_row(raw: Any) -> dict | None:
+    """One persisted demand row → canonical shape; None = drop the row.
+
+    Lenient like runtime rows (aggregates are state, not config):
+    wrong-typed values fall back per field, junk member ids are filtered.
+    """
+    if not isinstance(raw, dict):
+        return None
+    demand_on = raw.get("demand_on")
+    armed = raw.get("armed")
+    suppressed = raw.get("suppressed_reported")
+    members = raw.get("members")
+    return {
+        "demand_on": demand_on if isinstance(demand_on, bool) else False,
+        "armed": armed if isinstance(armed, bool) else False,
+        "members": (
+            [str(m) for m in members if isinstance(m, str)]
+            if isinstance(members, list) else []
+        ),
+        "suppressed_reported": (
+            suppressed if isinstance(suppressed, bool) else False
+        ),
+    }
+
+
+def _parse_demands(raw: Any) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for target, row in raw.items():
+        normalized = _normalize_demand_row(row)
+        if normalized is not None:
+            out[str(target)] = normalized
+    return out
+
+
 def _parse_m8(raw: Any) -> dict:
     if not isinstance(raw, dict):
         raw = {}
@@ -218,6 +257,7 @@ def parse_file(data: Any) -> EngineFile:
         runtime=_parse_runtime(data.get("runtime")),
         records=_parse_records(data.get("records")),
         m8=_parse_m8(data.get("m8")),
+        demands=_parse_demands(data.get("demands")),
     )
 
 
@@ -240,6 +280,9 @@ def serialize_file(engine_file: EngineFile) -> dict:
         "m8": {
             "imported": dict(engine_file.m8.get("imported") or {}),
             "dismissed": list(engine_file.m8.get("dismissed") or []),
+        },
+        "demands": {
+            target: dict(row) for target, row in engine_file.demands.items()
         },
     }
 

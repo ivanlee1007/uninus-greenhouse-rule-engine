@@ -81,6 +81,11 @@ EVENT_RULE_FIRED = f"{DOMAIN}_rule_fired"
 # A max-runtime cutoff fired (plan §4.4): the engine cut a run it started.
 # Carries the same record shape as EVENT_RULE_FIRED plus a "cutoff" verdict.
 EVENT_RULE_CUTOFF = f"{DOMAIN}_rule_cutoff"
+# Shared-demand aggregate transition or suppression (M2-E, plan §4.4).
+# Payload: {entry_id, target, transition (on|off|suppressed|owner_lost),
+# status (executed|failed|tracked), members, demand_on, armed, group_id,
+# group, detail?} — the audit trail for demand outputs.
+EVENT_DEMAND = f"{DOMAIN}_demand"
 # Convergence tick: re-evaluate every enabled group — covers missed state
 # events and duration/cooldown elapse between events (15 s granularity for
 # M1; precise deadline scheduling can land with M2 feedback verification).

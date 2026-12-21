@@ -233,7 +233,9 @@ class TestConstants(unittest.TestCase):
                          "uninus_greenhouse_rule_engine_store_")
 
     def test_version(self):
-        self.assertEqual(ENGINE_STORAGE_VERSION, 1)
+        # v2: the ``demands`` section (M2-E shared-demand aggregates) was
+        # added; v1 files parse leniently (missing section → empty dict).
+        self.assertEqual(ENGINE_STORAGE_VERSION, 2)
 
 
 if __name__ == "__main__":

@@ -209,6 +209,115 @@ def shared_demand_tick(member_hits, state, *, owner_present=True) -> dict:
 
 
 # --------------------------------------------------------------------------
+# Shared-demand wiring decisions (M2-E — the shell maps these to calls)
+# --------------------------------------------------------------------------
+
+def demand_members(groups) -> dict:
+    """target entity → [(group_id, rule_id)] for every ``shared_demand_on``
+    action across the given groups.
+
+    ``shared_demand_off`` is NOT a member — it is the forced-off + disarm
+    surface (plan §4.4: the aggregate owns the target; an off action ends
+    the demand and requires an explicit re-arm). Same shape tolerance as
+    :func:`target_claims` (GroupState / dict probes / Rule instances / raw
+    rule dicts); malformed rules are skipped, not raised.
+    """
+    members: dict = {}
+    for gs in groups or []:
+        if isinstance(gs, dict):
+            group_id = str(gs.get("group_id") or gs.get("id") or "")
+            raw_rules = gs.get("rules") or []
+        else:
+            group_id = str(
+                getattr(gs, "group_id", "") or getattr(gs, "id", "") or "")
+            raw_rules = getattr(gs, "rules", None) or []
+        for raw in raw_rules:
+            try:
+                rule = validate_rule(raw)
+            except (ValueError, TypeError):
+                continue
+            for action in rule.actions:
+                if action.kind == "shared_demand_on" and action.target:
+                    members.setdefault(action.target, []).append(
+                        (group_id, rule.id))
+    return members
+
+
+def demand_step(member_hits, state, *, gated, owner_present=True) -> dict:
+    """One shared-demand aggregate evaluation (M2-E).
+
+    Wraps :func:`shared_demand_tick` with the gating freeze: when
+    ``gated`` (D5 off, group disabled or manual), the aggregate FREEZES —
+    no state change, no transition, no event (a mode switch never drives:
+    the engine neither turns its output on nor off while paused; the next
+    gated evaluation resumes from the frozen baseline). Returns
+    ``{"applied", "state", "transition": "on"|"off"|None, "events"}`` —
+    the shell maps transitions to service calls and owns persistence.
+    """
+    prev = state or {}
+    if gated:
+        return {"applied": False, "state": prev, "transition": None,
+                "events": []}
+    out = shared_demand_tick(member_hits, prev, owner_present=owner_present)
+    prev_on = bool(prev.get("demand_on"))
+    new_on = bool(out["demand_on"])
+    if new_on and not prev_on:
+        transition = "on"
+    elif not new_on and prev_on:
+        transition = "off"
+    else:
+        transition = None
+    return {
+        "applied": True,
+        "state": out["state"],
+        "transition": transition,
+        "events": out["events"],
+    }
+
+
+def disarm_demand_state(state) -> dict:
+    """Forced-off + disarm (a ``shared_demand_off`` action or an operator
+    disarm that already made its own off call): the demand ends and never
+    resumes without an explicit re-arm. Members are kept for tracking; the
+    suppressed report resets — a fresh episode of silence is worth one
+    more audit line."""
+    prev = state or {}
+    return {
+        "demand_on": False,
+        "armed": False,
+        "members": [str(m) for m in (prev.get("members") or [])],
+        "suppressed_reported": False,
+    }
+
+
+def restart_disarm_state(state) -> dict:
+    """Boot-time / operator disarm (plan §4.4: 重啟後不自動重新啟用):
+    ``armed=False`` but the persisted ``demand_on`` baseline is KEPT, so
+    the first gated evaluation reconciles the target exactly once — a run
+    the engine started but is no longer armed for ends; it never turns
+    itself back on, and the state never diverges from the target."""
+    prev = state or {}
+    return {
+        "demand_on": bool(prev.get("demand_on")),
+        "armed": False,
+        "members": [str(m) for m in (prev.get("members") or [])],
+        "suppressed_reported": bool(prev.get("suppressed_reported")),
+    }
+
+
+def rearm_demand_state(state) -> dict:
+    """Operator re-arm: aggregation resumes on the next evaluation; the
+    members/baseline carry over (an on-transition re-asserts the target)."""
+    prev = state or {}
+    return {
+        "demand_on": bool(prev.get("demand_on")),
+        "armed": True,
+        "members": [str(m) for m in (prev.get("members") or [])],
+        "suppressed_reported": bool(prev.get("suppressed_reported")),
+    }
+
+
+# --------------------------------------------------------------------------
 # Max-runtime cutoff (water-control cutoff generalization)
 # --------------------------------------------------------------------------
 

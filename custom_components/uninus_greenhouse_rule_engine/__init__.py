@@ -124,6 +124,8 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_engine_import,
         engine_ws.ws_m8_scan,
         engine_ws.ws_m8_import,
+        engine_ws.ws_demands_list,
+        engine_ws.ws_demand_rearm,
     ):
         websocket_api.async_register_command(hass, command)
 

@@ -364,3 +364,45 @@ async def ws_m8_import(hass: HomeAssistant, connection, msg) -> None:
         _send_error(connection, msg["id"], "m8_error", str(err))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/demands_list", vol.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_demands_list(hass: HomeAssistant, connection, msg) -> None:
+    """Live shared-demand aggregates (M2-E): every demanded target with
+    member holds, aggregate state and gate view — the card's demand
+    surface."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(msg["id"], {"demands": runtime.demands_payload()})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/demand_rearm",
+        vol.Required("entry_id"): str,
+        vol.Required("target"): str,
+        vol.Required("armed"): vol.Boolean,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_demand_rearm(hass: HomeAssistant, connection, msg) -> None:
+    """Operator re-arm / disarm of one shared demand (M2-E). Disarm keeps
+    the demand_on baseline — the immediate re-evaluation ends the run
+    exactly once; re-arm resumes aggregation."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        state = runtime.set_demand_armed(msg["target"], msg["armed"])
+    except KeyError:
+        _send_error(connection, msg["id"], "not_found", "Unknown demand target")
+        return
+    connection.send_result(msg["id"], {"target": msg["target"], **state})

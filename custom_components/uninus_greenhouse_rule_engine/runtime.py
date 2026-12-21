@@ -80,9 +80,12 @@ from .engine_runtime import (
 )
 from .engine_store import EngineFile, EngineStore, GroupState, append_record
 from .executor import (
+    demand_members,
     find_claim_conflicts,
     find_save_conflicts,
     format_claim_conflicts,
+    rearm_demand_state,
+    restart_disarm_state,
     target_claims,
 )
 from .ha_executor import EntryExecutor
@@ -107,7 +110,8 @@ SEMANTICS = (
     "later control matches are shadowed); judgment lane evaluates every rule; "
     "fires are episode- and cooldown-gated; M2 dispatches action sequences "
     "behind the D5 switch + group auto_master, verifies feedback and cuts "
-    "over-long runs (max-runtime)"
+    "over-long runs (max-runtime); M2-E aggregates shared demands (OR over "
+    "member rules, gated freeze, restart disarms — never auto re-enables)"
 )
 
 
@@ -231,6 +235,9 @@ class RuleRuntime:
     def async_start(self) -> None:
         """Subscribe, start the convergence tick, sync views (never fires)."""
         self._running = True
+        # M2-E: a restart never auto re-enables a shared demand — disarm
+        # before the first tick so the baseline reconciles the target once.
+        self._disarm_demands_at_startup()
         self._rebuild_entities()
         self._resubscribe()
         self._schedule_tick()
@@ -303,6 +310,12 @@ class RuleRuntime:
                 ):
                     self._record_suppressed(group, hit, now)
                     side_effects = True
+        if execute:
+            # M2-E: reconcile shared-demand aggregates on every executed
+            # pass (state changes, threshold writes, convergence ticks).
+            # Member holds are computed FRESH inside the executor, so a
+            # filtered pass (group_ids) stays correct.
+            self._executor.demand_tick(now)
         self._refresh_entities()
         if side_effects:
             self._schedule_save()
@@ -700,12 +713,36 @@ class RuleRuntime:
         live = {r.id for gs in self._file.groups.values() for r in gs.rules}
         prune_runtime(self._file.runtime, live)
 
+    def _prune_demands(self) -> None:
+        """Drop aggregate state for targets no rule demands anymore."""
+        live = set(demand_members(self.groups))
+        for target in list(self._file.demands):
+            if target not in live:
+                del self._file.demands[target]
+
+    def _disarm_demands_at_startup(self) -> None:
+        """M2-E: a restart never auto re-enables a shared demand. The
+        persisted demand_on baseline is KEPT so the first gated tick
+        reconciles the target exactly once (a run the engine started but
+        is no longer armed for ends); only an explicit re-arm (WS
+        demand_rearm) resumes aggregation."""
+        if not self._file.demands:
+            return
+        for target, state in list(self._file.demands.items()):
+            self._file.demands[target] = restart_disarm_state(state)
+        _LOGGER.info(
+            "Shared demands disarmed at startup (never auto re-enable): %s",
+            sorted(self._file.demands),
+        )
+        self._schedule_save()
+
     def _after_structure_change(self) -> None:
         """Shared tail of every config mutation: resubscribe (refs may have
         moved), rebuild entities, sync views WITHOUT firing, persist."""
         self._resubscribe()
         self._rebuild_entities()
         self.evaluate(execute=False)
+        self._prune_demands()
         self._schedule_save()
 
     # ------------------------------------------------- WS-facing projections
@@ -730,6 +767,64 @@ class RuleRuntime:
             payload["matched"] = matched
             out.append(payload)
         return out
+
+    def demands_payload(self) -> list:
+        """Live shared-demand view (WS demands_list — the card's demand
+        surface): every demanded target with its members' current holds,
+        the aggregate state and the gate view."""
+        members = demand_members(self.groups)
+        out = []
+        for target, member_list in sorted(members.items()):
+            gid = member_list[0][0]
+            group = next((g for g in self.groups if g.id == gid), None)
+            state = self._file.demands.get(target) or {}
+            gated = not (
+                self.actuation_enabled
+                and group is not None
+                and group.enabled
+                and group.auto_master
+            )
+            member_rows = []
+            for _gid, rid in member_list:
+                rule = self.rule_by_id(rid)
+                member_rows.append({
+                    "rule_id": rid,
+                    "rule": rule.name if rule is not None else rid,
+                    "matched": bool(self.snapshot_for(rid)[0]),
+                })
+            out.append({
+                "target": target,
+                "group_id": gid,
+                "group": group.name if group is not None else "",
+                "members": member_rows,
+                "demand_on": bool(state.get("demand_on")),
+                "armed": bool(state.get("armed")),
+                "gated": gated,
+                "suppressed_reported": bool(state.get("suppressed_reported")),
+            })
+        return out
+
+    def set_demand_armed(self, target: str, armed: bool) -> dict:
+        """Operator re-arm / disarm surface (WS demand_rearm).
+
+        Both directions keep the ``demand_on`` baseline and flip only
+        ``armed`` (restart-disarm semantics): the immediate re-evaluation
+        produces the single reconciliation call — disarming an ON demand
+        ends the run exactly once; re-arming resumes aggregation (and
+        re-asserts ON when a member holds). A gated demand stays frozen;
+        the next gated tick resumes from the same baseline, so the state
+        never diverges from the target.
+        """
+        members = demand_members(self.groups)
+        if target not in members and target not in self._file.demands:
+            raise KeyError(f"unknown demand target {target}")
+        prev = self._file.demands.get(target) or {}
+        self._file.demands[target] = (
+            rearm_demand_state(prev) if armed else restart_disarm_state(prev)
+        )
+        self._schedule_save()
+        self._executor.demand_tick_for(target, time.time())
+        return dict(self._file.demands[target])
 
     def threshold_views(self) -> list:
         """Serialized thresholds + ownership flags for the card/WS."""

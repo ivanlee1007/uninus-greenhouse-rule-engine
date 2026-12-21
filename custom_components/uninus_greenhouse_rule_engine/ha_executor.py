@@ -26,6 +26,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
+    EVENT_DEMAND,
     EVENT_RULE_CUTOFF,
     FEEDBACK_TIMEOUT_SECONDS,
     OFF_KINDS,
@@ -36,6 +37,9 @@ from .executor import (
     build_dispatch_plan,
     check_max_runtime,
     cutoff_call_for,
+    disarm_demand_state,
+    demand_members,
+    demand_step,
     expected_feedback_state,
     service_call_for,
     step_result,
@@ -50,6 +54,7 @@ class EntryExecutor:
     def __init__(self, runtime: Any) -> None:
         self._runtime = runtime
         self._tasks: set = set()
+        self._demand_running = False  # reconciliation mutex (M2-E)
 
     # ----------------------------------------------------------- lifecycle
     def async_shutdown(self) -> None:
@@ -111,12 +116,18 @@ class EntryExecutor:
 
     async def _run_step(self, step: dict, action) -> dict:
         hass = self._runtime._hass
+        runtime = self._runtime
         kind = step["kind"]
         index = step["index"]
         try:
             if kind == "fire_event":
                 hass.bus.async_fire(step["event_type"], step["data"] or {})
                 outcome = step_result(index, kind, "executed")
+            elif kind == "shared_demand_on":
+                # M2-E: the aggregate owns the target — this step registers
+                # the hit and evaluates the demand IMMEDIATELY (never a
+                # bare turn_on that would bypass the OR-aggregate).
+                outcome = await self._run_demand_on(step, index)
             else:
                 call = service_call_for(action)
                 if call is None:
@@ -126,7 +137,18 @@ class EntryExecutor:
                     domain, service, data = call
                     await hass.services.async_call(
                         domain, service, data, blocking=True)
-                    outcome = step_result(index, kind, "executed")
+                    detail = ""
+                    if kind == "shared_demand_off":
+                        # Forced off + disarm (M2-E): the demand ends and
+                        # never resumes without an explicit re-arm.
+                        runtime._file.demands[action.target] = (
+                            disarm_demand_state(
+                                runtime._file.demands.get(action.target) or {}
+                            )
+                        )
+                        detail = ("demand forced off + disarmed — "
+                                  "re-arm required")
+                    outcome = step_result(index, kind, "executed", detail)
         except Exception as err:  # noqa: BLE001 — one bad step must not
             # kill the whole sequence; on_failure decides what happens next
             outcome = step_result(index, kind, "failed", str(err)[:200])
@@ -191,8 +213,13 @@ class EntryExecutor:
         """
         if getattr(rule, "max_runtime_seconds", None) is None:
             return
-        row = self._runtime._file.runtime.setdefault(rule.id, {})
         kind = step["kind"]
+        if kind.startswith("shared_demand"):
+            # The aggregate owns a demand target — per-rule max-runtime
+            # tracking would cut a run other members still demand (M2-E;
+            # demand-level cutoff is an M4 water-parity concern).
+            return
+        row = self._runtime._file.runtime.setdefault(rule.id, {})
         if kind in ON_KINDS:
             row["on_since"] = time.time()
             row["on_target"] = step["target"]
@@ -293,3 +320,167 @@ class EntryExecutor:
                     target, status)
         if changed:
             runtime._schedule_save()
+
+    # -------------------------------------------------- shared demand (M2-E)
+    def demand_tick(self, now: float) -> None:
+        """Convergence-tick hook: reconcile every shared-demand aggregate
+        (plan §4.4). Member holds come from FRESH level matches, so a
+        filtered evaluate pass stays correct; gated demands freeze."""
+        self._spawn(self._async_demand_tick(None, now))
+
+    def demand_tick_for(self, target: str, now: float) -> None:
+        """Immediate single-target reconciliation (operator re-arm)."""
+        self._spawn(self._async_demand_tick(target, now))
+
+    def _member_hits(self, member_list) -> dict:
+        """Fresh level match per member rule (snapshot_for recomputes from
+        live states — correct for any evaluate path)."""
+        hits: dict = {}
+        for _gid, rid in member_list:
+            try:
+                hits[rid] = bool(self._runtime.snapshot_for(rid)[0])
+            except Exception:  # noqa: BLE001 — a dead rule must not stall
+                hits[rid] = False  # the sweep; structural faults report it
+        return hits
+
+    def _gate_open(self, member_list) -> tuple:
+        """(gated, group) — a demand is gated unless D5, its group and the
+        group's auto_master are all on (fire-membership symmetry)."""
+        runtime = self._runtime
+        gid = member_list[0][0] if member_list else ""
+        group = next((g for g in runtime.groups if g.id == gid), None)
+        gated = not (
+            runtime.actuation_enabled
+            and group is not None
+            and group.enabled
+            and group.auto_master
+        )
+        return gated, group
+
+    async def _async_demand_tick(self, only_target, now) -> None:
+        runtime = self._runtime
+        if self._demand_running:
+            return  # a reconciliation is in flight — the next tick catches up
+        self._demand_running = True
+        changed = False
+        try:
+            members = demand_members(runtime.groups)
+            for target, member_list in members.items():
+                if only_target is not None and target != only_target:
+                    continue
+                gated, group = self._gate_open(member_list)
+                prev_state = dict(runtime._file.demands.get(target) or {})
+                out = demand_step(
+                    self._member_hits(member_list), prev_state, gated=gated)
+                if not out["applied"]:
+                    continue  # frozen — gate closed: no state, no calls
+                runtime._file.demands[target] = out["state"]
+                changed = True
+                await self._apply_demand(
+                    target, member_list, prev_state, out, group)
+        finally:
+            self._demand_running = False
+        if changed:
+            runtime._schedule_save()
+
+    async def _apply_demand(self, target, member_list, prev_state, out,
+                            group) -> None:
+        """Persist-then-act with rollback: a failed transition call reverts
+        the aggregate so the next evaluation retries (self-healing); every
+        outcome lands on the bus as an audit event."""
+        runtime = self._runtime
+        hass = runtime._hass
+        transition = out["transition"]
+        state = out["state"]
+        if transition not in ("on", "off"):
+            # suppressed / owner_lost / quiet — audit only, no service call
+            for ev in out["events"]:
+                if ev["kind"] in ("suppressed", "owner_lost"):
+                    self._fire_demand_event(
+                        target, member_list, state, ev["kind"], "tracked",
+                        group=group)
+            return
+        service = "turn_on" if transition == "on" else "turn_off"
+        try:
+            await hass.services.async_call(
+                "homeassistant", service, {"entity_id": target},
+                blocking=True)
+        except Exception as err:  # noqa: BLE001
+            runtime._file.demands[target] = prev_state  # rollback → retry
+            _LOGGER.error(
+                "Shared demand %s failed for %s: %s", transition, target, err)
+            self._fire_demand_event(
+                target, member_list, prev_state, transition, "failed",
+                group=group, detail=str(err)[:200])
+            return
+        self._fire_demand_event(
+            target, member_list, state, transition, "executed", group=group)
+        _LOGGER.info(
+            "Shared demand %s: %s (members %s)",
+            transition, target, state.get("members"))
+
+    async def _run_demand_on(self, step: dict, index: int) -> dict:
+        """A shared_demand_on step registers the hit into its aggregate and
+        evaluates it IMMEDIATELY (plan §4.4: 任一命中規則→共用開關 ON — an
+        alarm must not wait for the convergence tick). The hit path is
+        already gated (fire membership IS the authorization), so
+        ``gated=False`` here. Persist-then-act: the aggregate state lands
+        BEFORE the service call, so a concurrent tick sees the transition
+        and never double-fires; a failed call rolls the state back so the
+        next hit/tick retries (self-healing)."""
+        runtime = self._runtime
+        hass = runtime._hass
+        target = step["target"]
+        member_list = demand_members(runtime.groups).get(target) or []
+        prev_state = dict(runtime._file.demands.get(target) or {})
+        out = demand_step(self._member_hits(member_list), prev_state,
+                          gated=False)
+        if out["applied"]:
+            runtime._file.demands[target] = out["state"]
+        state = out["state"]
+        gid = member_list[0][0] if member_list else ""
+        group = next((g for g in runtime.groups if g.id == gid), None)
+        if out["transition"] != "on":
+            for ev in out["events"]:
+                if ev["kind"] in ("suppressed", "owner_lost"):
+                    self._fire_demand_event(
+                        target, member_list, state, ev["kind"], "tracked",
+                        group=group)
+            if not state.get("armed"):
+                reason = "disarmed — suppressed (re-arm required)"
+            elif state.get("demand_on"):
+                reason = "demand already on"
+            else:
+                reason = "no active members"
+            return step_result(index, step["kind"], "tracked", reason)
+        try:
+            await hass.services.async_call(
+                "homeassistant", "turn_on", {"entity_id": target},
+                blocking=True)
+        except Exception:
+            if out["applied"]:
+                runtime._file.demands[target] = prev_state  # rollback → retry
+            raise  # the outer handler marks the step failed
+        active = state.get("members") or []
+        return step_result(
+            index, step["kind"], "executed",
+            f"demand on — members {len(active)}/{len(member_list)}")
+
+    def _fire_demand_event(self, target, member_list, state, transition,
+                           status, *, group=None, detail="") -> None:
+        """One audit event on the bus (M2-E): demand transitions,
+        suppressions and failures are visible to automations/debuggers."""
+        payload = {
+            "entry_id": self._runtime._entry.entry_id,
+            "target": target,
+            "transition": transition,
+            "status": status,
+            "members": list(state.get("members") or []),
+            "demand_on": bool(state.get("demand_on")),
+            "armed": bool(state.get("armed")),
+            "group_id": member_list[0][0] if member_list else "",
+            "group": group.name if group is not None else "",
+        }
+        if detail:
+            payload["detail"] = detail
+        self._runtime._hass.bus.async_fire(EVENT_DEMAND, payload)
