@@ -1,0 +1,57 @@
+{
+  "_comment": "M4-A fan parity rule set for .223 — group_save payload. Fixtures: T=input_number.uninus_weather_card_test_temperature (-20..60), H=input_number.uninus_weather_card_test_humidity, output proxy=input_boolean.test_toggle. Thresholds as literals (fan defaults 29/25/93.4/81). duration 5s substitutes the fan default 120s for test speed. D5 must be ON + auto_master ON for the control lane to drive.",
+  "group": {
+    "id": "",
+    "name": "M4A-fan-parity",
+    "enabled": true,
+    "auto_master": true,
+    "rules": [
+      {
+        "name": "fan-parity-ON",
+        "enabled": true,
+        "trigger": "level",
+        "cooldown": 0,
+        "duration_seconds": 5,
+        "conditions": {
+          "logic": "all",
+          "children": [
+            {"kind": "state", "sensor": "input_boolean.test_toggle", "op": "eq", "value": "off"},
+            {
+              "logic": "any",
+              "children": [
+                {"kind": "compare", "sensor": "input_number.uninus_weather_card_test_temperature", "op": "gt", "target": {"value": 29}},
+                {"kind": "compare", "sensor": "input_number.uninus_weather_card_test_humidity", "op": "gt", "target": {"value": 93.4}}
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {"kind": "device_turn_on", "target": "input_boolean.test_toggle"}
+        ]
+      },
+      {
+        "name": "fan-parity-OFF",
+        "enabled": true,
+        "trigger": "level",
+        "cooldown": 0,
+        "duration_seconds": 5,
+        "conditions": {
+          "logic": "all",
+          "children": [
+            {"kind": "state", "sensor": "input_boolean.test_toggle", "op": "eq", "value": "on"},
+            {
+              "logic": "all",
+              "children": [
+                {"kind": "compare", "sensor": "input_number.uninus_weather_card_test_temperature", "op": "le", "target": {"value": 25}},
+                {"kind": "compare", "sensor": "input_number.uninus_weather_card_test_humidity", "op": "le", "target": {"value": 81}}
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {"kind": "device_turn_off", "target": "input_boolean.test_toggle"}
+        ]
+      }
+    ]
+  }
+}
