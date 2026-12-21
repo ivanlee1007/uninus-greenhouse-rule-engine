@@ -19,6 +19,10 @@ sensor change / timer tick:
   thresholds read their number entity; internal ones use the stored value);
 - ``build_threshold_index`` — threshold id → [group ids], so a threshold
   entity write dispatches to exactly the groups that reference it;
+- ``affected_groups`` — the changed-entity → affected-group dispatch
+  (requirement 4: only the groups whose inputs actually moved re-evaluate);
+- ``serialize_hit`` — one hit as the dry-run / WS response shape, with the
+  ``would_execute`` projection for the M2 executor;
 - ``select_m8_imports`` / ``install_m8_import`` — decision-1 M8 import:
   pick the rollup-causal entries not yet imported/dismissed and install the
   normalized payload as a storage-only group (pure storage write, no
@@ -38,7 +42,7 @@ try:  # package import (runtime)
     from .engine import RuleHit, apply_fire_policy, evaluate_group
     from .engine_store import EngineFile, GroupState
     from .m8_import import M8Import
-    from .rules import ConditionGroup, RuleGroup, new_id
+    from .rules import ConditionGroup, RuleGroup, new_id, serialize_action
 except ImportError:  # flat import — unit tests add the component dir
     from const import NO_READING  # type: ignore[no-redef]
     from engine import (  # type: ignore[no-redef]
@@ -47,7 +51,7 @@ except ImportError:  # flat import — unit tests add the component dir
     from engine_store import EngineFile, GroupState  # type: ignore[no-redef]
     from m8_import import M8Import  # type: ignore[no-redef]
     from rules import (  # type: ignore[no-redef]
-        ConditionGroup, RuleGroup, new_id,
+        ConditionGroup, RuleGroup, new_id, serialize_action,
     )
 
 
@@ -201,6 +205,36 @@ def build_record(group, hit: RuleHit, now: float,
     }
 
 
+def serialize_hit(hit: RuleHit, *, actuation_enabled: bool = True,
+                  auto_master: bool = True) -> dict:
+    """One hit as the dry-run / WS response shape (no record side effects).
+
+    ``would_execute`` answers "if this fired right now, would the M2
+    executor actually drive?": judgment-lane hits never wait on D5;
+    control-lane hits need D5 and the group's auto_master; shadowed hits
+    never execute (the control firewall already produced a winner).
+    """
+    would_execute = bool(
+        hit.actionable
+        and not hit.shadowed
+        and (hit.lane == "judgment" or (actuation_enabled and auto_master))
+    )
+    return {
+        "rule_id": hit.rule.id,
+        "rule": hit.rule.name,
+        "lane": hit.lane,
+        "matched": hit.matched,
+        "edge": hit.edge,
+        "qualified": hit.qualified,
+        "cooldown_ok": hit.cooldown_ok,
+        "actionable": hit.actionable,
+        "shadowed": hit.shadowed,
+        "would_execute": would_execute,
+        "conditions": [dict(s) for s in hit.snapshots],
+        "actions": [serialize_action(a) for a in hit.rule.actions],
+    }
+
+
 # --------------------------------------------------------------------------
 # Threshold resolution
 # --------------------------------------------------------------------------
@@ -259,6 +293,25 @@ def build_threshold_index(groups) -> dict:
             for tid in ids:
                 index.setdefault(tid, []).append(group.id)
     return index
+
+
+def affected_groups(sensor_index: dict, threshold_index: dict,
+                    thresholds, entity_id: str) -> set:
+    """Group ids whose inputs the changed entity actually feeds (req. 4).
+
+    A state change only re-evaluates the groups that reference the changed
+    entity: the sensor→group index for condition sensors and entity
+    targets, plus the adopted-threshold dispatch (a threshold whose
+    ``entity_id`` matches the changed entity pulls in every group that
+    references that threshold id). Internal thresholds have no entity and
+    never dispatch through here — their value changes go through
+    ``set_threshold_value`` instead.
+    """
+    out: set = set(sensor_index.get(entity_id, ()))
+    for item in thresholds:
+        if item.entity_id and item.entity_id == entity_id:
+            out.update(threshold_index.get(item.id, ()))
+    return out
 
 
 def _node_refs(node, sensors: set, entities: set, thresholds: set) -> None:

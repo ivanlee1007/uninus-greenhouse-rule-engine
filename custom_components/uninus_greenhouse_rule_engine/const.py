@@ -64,6 +64,10 @@ DEFAULT_STEP = 0.1
 # --- Entry / config flow ------------------------------------------------------
 CONF_NAME = "name"
 DEFAULT_NAME = "溫室規則引擎"
+# D5 (user decision 2026-12-21): entry-level actuation switch, stored in
+# entry options, default OFF. M1 is the read path — the option is read and
+# surfaced but gates nothing until M2's executor lands.
+CONF_ACTUATION_ENABLED = "actuation_enabled"
 
 # --- Runtime / events ---------------------------------------------------------
 # Bus event fired for every rule fire (M8 parity: the audit trail is not

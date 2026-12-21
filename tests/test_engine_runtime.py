@@ -17,12 +17,12 @@ if COMP not in sys.path:
     sys.path.insert(0, COMP)
 
 import engine_runtime
-from engine import RuleHit, new_runtime_entry
+from engine import RuleHit, build_sensor_index, new_runtime_entry
 from engine_runtime import (
-    build_record, build_threshold_index, evaluate_entry, group_from_state,
-    install_m8_import, prune_runtime, reset_group_history,
+    affected_groups, build_record, build_threshold_index, evaluate_entry,
+    group_from_state, install_m8_import, prune_runtime, reset_group_history,
     resolve_threshold_values, runtime_views, select_m8_imports,
-    structural_faults, suppressed_hits,
+    serialize_hit, structural_faults, suppressed_hits,
 )
 from engine_store import EngineFile, GroupState
 from m8_import import normalize_m8
@@ -437,6 +437,84 @@ class TestBuildThresholdIndex(unittest.TestCase):
     def test_literal_and_entity_targets_yield_no_entries(self):
         g = mk_group([mk_rule()], gid="g1")  # literal target
         self.assertEqual(build_threshold_index([g]), {})
+
+
+class TestAffectedGroups(unittest.TestCase):
+    """affected_groups — requirement 4 dispatch: a state change only
+    re-evaluates the groups whose inputs actually moved."""
+
+    def _setup(self):
+        g1 = mk_group([mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a"))),
+                       mk_rule(conditions=grp_raw({"kind": "compare", "sensor": "sensor.b",
+                                                   "op": "gt",
+                                                   "target": {"threshold_id": "t1"}}))],
+                      gid="g1")
+        g2 = mk_group([mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.c")))],
+                      gid="g2")
+        sensor_index = build_sensor_index([g1, g2])
+        threshold_index = build_threshold_index([g1, g2])
+        thresholds = [ThresholdItem(id="t1", name="T", value=1.0,
+                                    entity_id="number.t1")]
+        return sensor_index, threshold_index, thresholds
+
+    def test_sensor_change_dispatches_owning_groups(self):
+        si, ti, th = self._setup()
+        self.assertEqual(affected_groups(si, ti, th, "sensor.a"), {"g1"})
+        self.assertEqual(affected_groups(si, ti, th, "sensor.c"), {"g2"})
+        self.assertEqual(affected_groups(si, ti, th, "sensor.unknown"), set())
+
+    def test_adopted_threshold_entity_dispatch(self):
+        si, ti, th = self._setup()
+        # number.t1 changed → the group referencing t1 re-evaluates
+        self.assertEqual(affected_groups(si, ti, th, "number.t1"), {"g1"})
+
+    def test_internal_threshold_has_no_entity_dispatch(self):
+        si, ti, _ = self._setup()
+        thresholds = [ThresholdItem(id="t1", name="T", value=1.0)]
+        self.assertEqual(affected_groups(si, ti, thresholds, "number.t1"), set())
+
+
+class TestSerializeHit(unittest.TestCase):
+    """serialize_hit — the dry-run / WS response shape for one hit."""
+
+    def _hit(self, **kw):
+        from engine import RuleHit
+        rule = mk_rule(actions=CONTROL_ACTIONS)
+        defaults = dict(rule=rule, lane="control", matched=True, edge=False,
+                        qualified=True, cooldown_ok=True, actionable=True,
+                        shadowed=False,
+                        snapshots=({"sensor": "sensor.x", "current": 40.0,
+                                    "matched": True},))
+        defaults.update(kw)
+        return RuleHit(**defaults)
+
+    def test_shape_and_would_execute(self):
+        from engine_runtime import serialize_hit
+        hit = self._hit()
+        data = serialize_hit(hit, actuation_enabled=True, auto_master=True)
+        self.assertEqual(data["rule_id"], hit.rule.id)
+        self.assertEqual(data["lane"], "control")
+        self.assertTrue(data["actionable"])
+        self.assertTrue(data["would_execute"])
+        self.assertEqual(data["actions"][0]["kind"], "cover_close")
+        self.assertEqual(data["conditions"][0]["sensor"], "sensor.x")
+
+    def test_control_lane_blocked_when_d5_off(self):
+        from engine_runtime import serialize_hit
+        hit = self._hit(lane="control", actionable=False)
+        data = serialize_hit(hit, actuation_enabled=False, auto_master=True)
+        self.assertFalse(data["would_execute"])
+        # judgment lane never waits on D5
+        jhit = self._hit(lane="judgment", actionable=True)
+        jdata = serialize_hit(jhit, actuation_enabled=False, auto_master=False)
+        self.assertTrue(jdata["would_execute"])
+
+    def test_shadowed_hit_never_would_execute(self):
+        from engine_runtime import serialize_hit
+        hit = self._hit(lane="control", actionable=False, shadowed=True)
+        data = serialize_hit(hit, actuation_enabled=True, auto_master=True)
+        self.assertFalse(data["would_execute"])
+        self.assertTrue(data["shadowed"])
 
 
 class TestStructuralFaults(unittest.TestCase):
