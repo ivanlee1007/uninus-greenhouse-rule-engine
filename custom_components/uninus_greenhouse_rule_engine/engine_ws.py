@@ -211,7 +211,7 @@ async def ws_thresholds_save(hass: HomeAssistant, connection, msg) -> None:
         vol.Required("type"): f"{DOMAIN}/thresholds_set_value",
         vol.Required("entry_id"): str,
         vol.Required("threshold_id"): str,
-        vol.Required("value"): (int, float),
+        vol.Required("value"): vol.Coerce(float),
     }
 )
 @websocket_api.require_admin
