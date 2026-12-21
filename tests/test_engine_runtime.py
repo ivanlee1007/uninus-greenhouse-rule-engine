@@ -22,6 +22,7 @@ from engine_runtime import (
     build_record, build_threshold_index, evaluate_entry, group_from_state,
     install_m8_import, prune_runtime, reset_group_history,
     resolve_threshold_values, runtime_views, select_m8_imports,
+    suppressed_hits,
 )
 from engine_store import EngineFile, GroupState
 from m8_import import normalize_m8
@@ -168,6 +169,25 @@ class TestEvaluateEntry(unittest.TestCase):
         self.assertEqual(passes, [])
         self.assertEqual(runtime, {})
 
+    def test_level_only_pass_syncs_bookkeeping_without_firing(self):
+        # Config-load / rule-save refreshes update sensor views AND edge
+        # history (prev/since) but must NEVER fire or touch counters
+        # (M8: config changes never surprise-fire).
+        group = mk_group([mk_rule(cooldown=0)])
+        runtime: dict = {}
+        passes = evaluate_entry([group], {"sensor.x": "40"}, {}, runtime,
+                                1000.0, apply_fire=False)
+        g, ev, fires = passes[0]
+        self.assertEqual(fires, [])
+        self.assertTrue(ev.levels[group.rules[0].id])
+        rule_id = group.rules[0].id
+        self.assertIn(rule_id, runtime)          # row synced ...
+        self.assertTrue(runtime[rule_id]["prev"])
+        self.assertEqual(runtime[rule_id]["since"], 1000.0)
+        self.assertEqual(runtime[rule_id]["fired_count"], 0)   # ... but no
+        self.assertIsNone(runtime[rule_id]["last_fired"])      # fire fields
+        self.assertFalse(runtime[rule_id]["fired_episode"])
+
     def test_levels_exposed_for_sensor_view(self):
         on = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a", value=10.0)))
         off = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a", value=99.0)))
@@ -231,6 +251,7 @@ class TestBuildRecord(unittest.TestCase):
              "status": "record-only"},
         ])
         self.assertEqual(record["fired_count"], 3)
+        self.assertFalse(record["cooldown_skipped"])
 
     def test_judgment_record_actions(self):
         rule = validate_rule({"name": "告警", "conditions": grp_raw(cond_raw()),
@@ -243,6 +264,21 @@ class TestBuildRecord(unittest.TestCase):
         self.assertEqual(record["actions"], [
             {"kind": "fire_event", "target": "", "status": "record-only"},
         ])
+
+    def test_suppressed_record_has_no_actions(self):
+        # Plan §稽核: cooldown-suppressed hits are recorded too (M8 parity),
+        # with an empty action list — nothing was attempted.
+        rule = validate_rule({"name": "強風", "conditions": grp_raw(cond_raw()),
+                              "actions": CONTROL_ACTIONS})
+        group = validate_group({"id": "g1", "name": "捲揚", "rules": [rule]})
+        hit = RuleHit(rule=rule, lane="control", matched=True, edge=False,
+                      qualified=True, cooldown_ok=False, actionable=False,
+                      shadowed=False, snapshots=())
+        record = build_record(group, hit, 7.0, {"fired_count": 2},
+                              cooldown_skipped=True)
+        self.assertTrue(record["cooldown_skipped"])
+        self.assertEqual(record["actions"], [])
+        self.assertEqual(record["fired_count"], 2)
 
 
 class TestResolveThresholdValues(unittest.TestCase):
@@ -273,6 +309,100 @@ class TestResolveThresholdValues(unittest.TestCase):
         values = resolve_threshold_values(
             self._thresholds(), {"number.adopted": "abc"})
         self.assertIsNone(values["t2"])
+
+
+class TestSuppressedHits(unittest.TestCase):
+    """suppressed_hits — cooldown-blocked hits for the audit ring (M8 §稽核).
+
+    A suppression is a hit that matched + qualified (duration gate passed) +
+    was not shadowed, but the cooldown gate blocked it. Shadowed hits (the
+    control firewall already produced a winner) and duration-pending hits
+    (still waiting, not blocked) are never suppressions.
+
+    M8's noise filter — log a suppression only when a side effect would
+    actually have been attempted — generalized for the dual-lane model:
+    judgment-lane rules with actions always qualify (their events/services
+    never wait on the actuation switch); control-lane rules qualify only
+    when D5 (actuation_enabled) and the group's auto_master are on.
+    """
+
+    def _pass(self, group, states, runtime, now):
+        _, ev, _ = evaluate_entry([group], states, {}, runtime, now)[0]
+        return ev
+
+    def test_cooldown_blocked_hit_is_a_suppression(self):
+        group = mk_group([mk_rule(cooldown=100)], gid="g1")
+        runtime: dict = {}
+        rid = group.rules[0].id
+        # fire at t=0 ...
+        self._pass(group, {"sensor.x": "40"}, runtime, 1000.0)
+        # ... episode ends ...
+        self._pass(group, {"sensor.x": "0"}, runtime, 1010.0)
+        # ... match again within cooldown → hit, cooldown-blocked
+        ev = self._pass(group, {"sensor.x": "40"}, runtime, 1020.0)
+        sup = suppressed_hits(ev)
+        self.assertEqual([h.rule.id for h in sup], [rid])
+        self.assertFalse(sup[0].cooldown_ok)
+
+    def test_shadowed_and_unqualified_are_not_suppressions(self):
+        # first control rule cooldown-blocked → suppression candidate;
+        # the second control rule is shadowed by the firewall → never one
+        r1 = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a", value=10.0)),
+                     actions=CONTROL_ACTIONS, cooldown=100, id="r1")
+        r2 = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a", value=5.0)),
+                     actions=CONTROL_ACTIONS, cooldown=0, id="r2")
+        group = mk_group([r1, r2])
+        runtime: dict = {}
+        self._pass(group, {"sensor.a": "40"}, runtime, 1000.0)
+        self._pass(group, {"sensor.a": "0"}, runtime, 1010.0)
+        ev = self._pass(group, {"sensor.a": "40"}, runtime, 1020.0)
+        self.assertEqual([h.rule.id for h in suppressed_hits(ev)], ["r1"])
+        # duration-pending hit (not qualified) is not a suppression
+        g2 = mk_group([mk_rule(cooldown=0, duration_seconds=60)], gid="g2")
+        rt2: dict = {}
+        self._pass(g2, {"sensor.x": "40"}, rt2, 1000.0)
+        ev2 = self._pass(g2, {"sensor.x": "40"}, rt2, 1010.0)
+        self.assertEqual(suppressed_hits(ev2), [])
+
+    def test_m8_noise_filter_is_lane_aware(self):
+        # judgment rule with actions: logged regardless of D5 (the alarm
+        # side never waits on the actuation switch)
+        jgroup = mk_group([mk_rule(cooldown=100)], gid="gj")  # fire_event
+        jrt: dict = {}
+        self._pass(jgroup, {"sensor.x": "40"}, jrt, 1000.0)
+        self._pass(jgroup, {"sensor.x": "0"}, jrt, 1010.0)
+        jev = self._pass(jgroup, {"sensor.x": "40"}, jrt, 1020.0)
+        self.assertEqual(len(suppressed_hits(jev, actuation_enabled=False)), 1)
+
+        # control rule: D5 off → nothing would have been attempted → not
+        # logged; D5 on + auto_master on → logged
+        cgroup = mk_group([mk_rule(cooldown=100, actions=CONTROL_ACTIONS)],
+                          gid="gc")
+        crt: dict = {}
+        self._pass(cgroup, {"sensor.x": "40"}, crt, 1000.0)
+        self._pass(cgroup, {"sensor.x": "0"}, crt, 1010.0)
+        cev = self._pass(cgroup, {"sensor.x": "40"}, crt, 1020.0)
+        self.assertEqual(suppressed_hits(cev, actuation_enabled=False), [])
+        self.assertEqual(len(suppressed_hits(cev, actuation_enabled=True)), 1)
+
+        # D5 on but the group is manual → not logged
+        manual = mk_group([mk_rule(cooldown=100, actions=CONTROL_ACTIONS)],
+                          gid="gm", auto_master=False)
+        mrt: dict = {}
+        self._pass(manual, {"sensor.x": "40"}, mrt, 1000.0)
+        self._pass(manual, {"sensor.x": "0"}, mrt, 1010.0)
+        mev = self._pass(manual, {"sensor.x": "40"}, mrt, 1020.0)
+        self.assertEqual(
+            suppressed_hits(mev, actuation_enabled=True, auto_master=False),
+            [])
+
+        # rules without actions never suppress-log (nothing to report)
+        nogroup = mk_group([mk_rule(cooldown=100, actions=[])], gid="gn")
+        nrt: dict = {}
+        self._pass(nogroup, {"sensor.x": "40"}, nrt, 1000.0)
+        self._pass(nogroup, {"sensor.x": "0"}, nrt, 1010.0)
+        nev = self._pass(nogroup, {"sensor.x": "40"}, nrt, 1020.0)
+        self.assertEqual(suppressed_hits(nev), [])
 
 
 class TestBuildThresholdIndex(unittest.TestCase):

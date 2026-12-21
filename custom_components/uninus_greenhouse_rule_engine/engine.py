@@ -379,7 +379,8 @@ def new_runtime_entry() -> dict:
     }
 
 
-def apply_fire_policy(evaluation, runtime: dict, now: float) -> list:
+def apply_fire_policy(evaluation, runtime: dict, now: float,
+                      *, fire: bool = True) -> list:
     """Update bookkeeping from one group evaluation; return the hits that FIRE.
 
     Fire = matched + qualified (duration gate, already on the hit) +
@@ -391,6 +392,11 @@ def apply_fire_policy(evaluation, runtime: dict, now: float) -> list:
     :func:`new_runtime_entry` (created on demand); rows for rules absent
     from this evaluation are left untouched (stale ids are pruned by the
     caller). Mutates ``runtime`` in place — the runtime persists it.
+
+    ``fire=False`` runs the bookkeeping pass (prev/since sync, episode
+    re-arm) but returns no fires and never touches ``last_fired`` /
+    ``fired_count`` / ``fired_episode`` — the config-refresh path that must
+    update sensor views without surprise-firing (M8 parity).
     """
     fires: list = []
     for rule_id, level in evaluation.levels.items():
@@ -405,6 +411,8 @@ def apply_fire_policy(evaluation, runtime: dict, now: float) -> list:
             rt["since"] = None            # episode over → re-arm
             rt["fired_episode"] = False
         rt["prev"] = level
+    if not fire:
+        return fires
     for hit in evaluation.hits:
         if hit.shadowed or not hit.qualified or not hit.cooldown_ok:
             continue

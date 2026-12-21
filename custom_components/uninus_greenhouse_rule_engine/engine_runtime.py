@@ -13,6 +13,8 @@ sensor change / timer tick:
   rule deletion and group toggles / rule edits;
 - ``build_record`` — one ring-buffer record for a fire (M1: every action is
   ``record-only``; device execution lands in M2 behind D5);
+- ``suppressed_hits`` — cooldown-blocked hits for the audit ring, with the
+  M8 noise filter generalized per lane (plan §稽核);
 - ``resolve_threshold_values`` — threshold id → live value (adopted
   thresholds read their number entity; internal ones use the stored value);
 - ``build_threshold_index`` — threshold id → [group ids], so a threshold
@@ -73,7 +75,8 @@ def runtime_views(runtime: dict) -> tuple:
 
 
 def evaluate_entry(groups, states, threshold_values, runtime: dict,
-                   now: float, *, actuation_enabled: bool = True) -> list:
+                   now: float, *, actuation_enabled: bool = True,
+                   apply_fire: bool = True) -> list:
     """One entry-level evaluation pass over every enabled group.
 
     ``threshold_values`` is the already-resolved id → value map (see
@@ -81,6 +84,10 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
     fires), ...]`` — disabled groups are skipped entirely (their rules keep
     stale bookkeeping until re-enabled, and ``reset_group_history`` decides
     what that means). Mutates ``runtime`` in place via the fire policy.
+
+    ``apply_fire=False`` is the config-refresh path: bookkeeping syncs
+    (prev/since) but nothing fires and no counters move — M8 parity
+    (config changes must never surprise-fire).
     """
     prev, since, last = runtime_views(runtime)
     passes: list = []
@@ -92,7 +99,7 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
             actuation_enabled=actuation_enabled,
             prev=prev, duration_since=since, now=now, last_fired=last,
         )
-        fires = apply_fire_policy(evaluation, runtime, now)
+        fires = apply_fire_policy(evaluation, runtime, now, fire=apply_fire)
         passes.append((group, evaluation, fires))
     return passes
 
@@ -127,18 +134,58 @@ def reset_group_history(runtime: dict, group) -> None:
 
 
 # --------------------------------------------------------------------------
+# Suppressed-hit audit (M8 parity, plan §稽核)
+# --------------------------------------------------------------------------
+
+def suppressed_hits(evaluation, *, actuation_enabled: bool = True,
+                    auto_master: bool = True) -> list:
+    """Hits the cooldown gate blocked — candidates for audit records.
+
+    A suppression is matched + qualified (duration gate passed) + not
+    shadowed, but ``cooldown_ok`` is False. Shadowed hits (the control
+    firewall already produced a winner) and duration-pending hits (still
+    waiting, not blocked) are never suppressions.
+
+    M8's noise filter — a suppression record only when a side effect would
+    actually have been attempted — generalized for the dual-lane model:
+    judgment-lane rules with actions always qualify (their events/services
+    never wait on the actuation switch); control-lane rules qualify only
+    when D5 (``actuation_enabled``) and the group's ``auto_master`` are on.
+    Rules without actions never suppress-log (nothing to report). The
+    caller decides whether to actually record (``build_record`` with
+    ``cooldown_skipped=True``).
+    """
+    out: list = []
+    for hit in evaluation.hits:
+        if hit.shadowed or not hit.qualified or hit.cooldown_ok:
+            continue
+        if not hit.rule.actions:
+            continue
+        if hit.lane == "judgment" or (actuation_enabled and auto_master):
+            out.append(hit)
+    return out
+
+
+# --------------------------------------------------------------------------
 # Records
 # --------------------------------------------------------------------------
 
 def build_record(group, hit: RuleHit, now: float,
-                 runtime_row: dict | None) -> dict:
-    """One ring-buffer record for a fire.
+                 runtime_row: dict | None, *,
+                 cooldown_skipped: bool = False) -> dict:
+    """One ring-buffer record for a fire (or a cooldown-suppressed hit).
 
     M1 records every action as ``record-only`` — the read path never drives
     a device. M2's executor replaces the status with the real dispatch
-    result behind the D5 gate.
+    result behind the D5 gate. Cooldown-suppressed hits (plan §稽核: every
+    hit lands in the ring buffer, M8 parity) carry an empty action list —
+    nothing was attempted.
     """
     row = runtime_row or {}
+    actions = [] if cooldown_skipped else [
+        {"kind": a.kind, "target": a.target, "status": "record-only"}
+        for a in hit.rule.actions
+    ]
     return {
         "ts": now,
         "group_id": group.id,
@@ -147,11 +194,9 @@ def build_record(group, hit: RuleHit, now: float,
         "rule": hit.rule.name,
         "lane": hit.lane,
         "edge": hit.edge,
+        "cooldown_skipped": cooldown_skipped,
         "conditions": [dict(s) for s in hit.snapshots],
-        "actions": [
-            {"kind": a.kind, "target": a.target, "status": "record-only"}
-            for a in hit.rule.actions
-        ],
+        "actions": actions,
         "fired_count": int(row.get("fired_count", 0)),
     }
 
