@@ -261,6 +261,56 @@ def build_threshold_index(groups) -> dict:
     return index
 
 
+def _node_refs(node, sensors: set, entities: set, thresholds: set) -> None:
+    """Collect every reference a condition tree makes (sensors, entity
+    targets, threshold ids) — the fault scan's input."""
+    if isinstance(node, ConditionGroup):
+        for child in node.children:
+            _node_refs(child, sensors, entities, thresholds)
+        return
+    if getattr(node, "sensor", ""):
+        sensors.add(node.sensor)
+    for target in (getattr(node, "target", None),
+                   getattr(node, "low", None),
+                   getattr(node, "high", None)):
+        if target is None:
+            continue
+        if getattr(target, "entity", ""):
+            entities.add(target.entity)
+        if getattr(target, "threshold_id", ""):
+            thresholds.add(target.threshold_id)
+
+
+def structural_faults(group, thresholds, known_entities) -> list:
+    """Dangling references in one group — the fault binary_sensor's input.
+
+    A fault is anything that would silently never match: a condition sensor
+    that does not exist, an entity target that does not exist, a threshold
+    reference with no such threshold, or an adopted threshold whose backing
+    entity is gone. Deterministic (deduplicated, sorted).
+    """
+    sensors: set = set()
+    entities: set = set()
+    threshold_ids: set = set()
+    for rule in group.rules:
+        _node_refs(rule.conditions, sensors, entities, threshold_ids)
+    by_id = {item.id: item for item in thresholds}
+    faults: set = set()
+    for sensor in sensors:
+        if sensor not in known_entities:
+            faults.add(f"sensor {sensor} not found")
+    for entity in entities:
+        if entity not in known_entities:
+            faults.add(f"entity {entity} not found")
+    for tid in threshold_ids:
+        item = by_id.get(tid)
+        if item is None:
+            faults.add(f"threshold {tid} missing")
+        elif item.entity_id and item.entity_id not in known_entities:
+            faults.add(f"threshold {tid} entity {item.entity_id} missing")
+    return sorted(faults)
+
+
 # --------------------------------------------------------------------------
 # M8 import (decision 1)
 # --------------------------------------------------------------------------

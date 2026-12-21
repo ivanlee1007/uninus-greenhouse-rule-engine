@@ -22,7 +22,7 @@ from engine_runtime import (
     build_record, build_threshold_index, evaluate_entry, group_from_state,
     install_m8_import, prune_runtime, reset_group_history,
     resolve_threshold_values, runtime_views, select_m8_imports,
-    suppressed_hits,
+    structural_faults, suppressed_hits,
 )
 from engine_store import EngineFile, GroupState
 from m8_import import normalize_m8
@@ -31,9 +31,15 @@ from rules import ThresholdItem, validate_group, validate_rule
 
 # ---- raw-dict helpers (same style as test_engine.py) ----
 
-def cond_raw(sensor="sensor.x", op="gt", value=10.0):
-    return {"kind": "compare", "sensor": sensor, "op": op,
-            "target": {"value": value}}
+def cond_raw(sensor="sensor.x", op="gt", value=10.0, threshold_id="", entity=""):
+    target = {}
+    if threshold_id:
+        target["threshold_id"] = threshold_id
+    elif entity:
+        target["entity"] = entity
+    else:
+        target["value"] = value
+    return {"kind": "compare", "sensor": sensor, "op": op, "target": target}
 
 
 def grp_raw(*children, logic="all"):
@@ -431,6 +437,52 @@ class TestBuildThresholdIndex(unittest.TestCase):
     def test_literal_and_entity_targets_yield_no_entries(self):
         g = mk_group([mk_rule()], gid="g1")  # literal target
         self.assertEqual(build_threshold_index([g]), {})
+
+
+class TestStructuralFaults(unittest.TestCase):
+    """structural_faults — dangling references for the fault binary_sensor.
+
+    A fault is a reference that would silently never match: a condition
+    sensor that does not exist, an entity target that does not exist, a
+    threshold reference with no such threshold, or an adopted threshold
+    whose backing entity is gone. Deterministic (deduplicated, sorted).
+    """
+
+    def test_clean_group_has_no_faults(self):
+        rule = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.x", threshold_id="t1")))
+        group = mk_group([rule])
+        thresholds = [ThresholdItem(id="t1", name="T", value=1.0)]
+        self.assertEqual(
+            structural_faults(group, thresholds, {"sensor.x"}), [])
+
+    def test_missing_sensor_entity_and_threshold(self):
+        r1 = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.gone", threshold_id="t1")))
+        r2 = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.ok", entity="number.gone")))
+        group = mk_group([r1, r2])
+        faults = structural_faults(group, [], {"sensor.ok"})
+        self.assertIn("sensor sensor.gone not found", faults)
+        self.assertIn("threshold t1 missing", faults)
+        self.assertIn("entity number.gone not found", faults)
+
+    def test_adopted_threshold_missing_entity(self):
+        rule = mk_rule(conditions=grp_raw(
+            cond_raw(sensor="sensor.x", threshold_id="t2")))
+        group = mk_group([rule])
+        thresholds = [ThresholdItem(id="t2", name="T", value=1.0,
+                                    entity_id="number.adopted")]
+        self.assertEqual(
+            structural_faults(group, thresholds, {"sensor.x"}),
+            ["threshold t2 entity number.adopted missing"])
+
+    def test_nested_conditions_are_walked(self):
+        leaf = cond_raw(sensor="sensor.deep", op="lt", value=1.0)
+        nested = {"logic": "any", "children": [grp_raw(leaf)]}
+        group = mk_group([mk_rule(conditions=nested)])
+        faults = structural_faults(group, [], set())
+        self.assertEqual(faults, ["sensor sensor.deep not found"])
 
 
 class TestSelectM8Imports(unittest.TestCase):

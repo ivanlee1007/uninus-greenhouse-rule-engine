@@ -60,3 +60,36 @@ NO_READING = (None, "", "unknown", "unavailable", "none")
 WIDE_MIN = -1000000.0
 WIDE_MAX = 1000000.0
 DEFAULT_STEP = 0.1
+
+# --- Entry / config flow ------------------------------------------------------
+CONF_NAME = "name"
+DEFAULT_NAME = "溫室規則引擎"
+
+# --- Runtime / events ---------------------------------------------------------
+# Bus event fired for every rule fire (M8 parity: the audit trail is not
+# gated by D5 — only device actuation is, and that lands in M2).
+EVENT_RULE_FIRED = f"{DOMAIN}_rule_fired"
+# Convergence tick: re-evaluate every enabled group — covers missed state
+# events and duration/cooldown elapse between events (15 s granularity for
+# M1; precise deadline scheduling can land with M2 feedback verification).
+CONVERGENCE_TICK_SECONDS = 15
+# Debounce for fire-driven persistence (bursts coalesce into one write).
+SAVE_DEBOUNCE_SECONDS = 10.0
+# Deferred entity refresh after a rebuild: freshly added entities are not
+# hass-ready yet (v0.4.1 lesson — an immediate write would be skipped).
+REBUILD_REFRESH_DELAY = 1.5
+
+# --- M8 bridge (read-only cross-integration coupling) --------------------------
+# The engine imports rollup-causal M8 rule sets (decision 1) by READING
+# their storage files and entity registry — never their code, never their
+# state. These constants are the contract; if rollup-causal changes its
+# storage layout or unique-id scheme, update them here.
+RC_DOMAIN = "uninus_greenhouse_rollup_causal"
+RC_RULES_STORAGE_VERSION = 2
+RC_RULES_KEY_PREFIX = f"{RC_DOMAIN}_rules_"
+# The six builtin verdict threshold keys (rollup-causal const THRESHOLD_KEYS).
+RC_THRESHOLD_KEYS = (
+    "th_up_wind", "th_up_low_temp",
+    "th_s1_wind", "th_s2_wind",
+    "th_s1_low_temp", "th_s2_low_temp",
+)
