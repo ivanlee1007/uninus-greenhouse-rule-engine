@@ -41,6 +41,8 @@ from .executor import (
     demand_members,
     demand_step,
     expected_feedback_state,
+    rearm_demand_state,
+    restart_disarm_state,
     service_call_for,
     step_result,
 )
@@ -331,6 +333,35 @@ class EntryExecutor:
     def demand_tick_for(self, target: str, now: float) -> None:
         """Immediate single-target reconciliation (operator re-arm)."""
         self._spawn(self._async_demand_tick(target, now))
+
+    def demand_set_armed(self, target: str, armed: bool, now: float) -> None:
+        """Operator re-arm / disarm (M2-E race fix).
+
+        The flip runs INSIDE the executor's serialization: an in-flight
+        reconciliation holds ``_demand_running`` and would otherwise save
+        over the operator's write (lost update — observed live: a disarm
+        during a reconcile got overwritten back to armed). We wait the
+        mutex out (bounded), flip, then re-evaluate in one synchronous
+        stretch — no yield between the flip and the reconcile's state
+        read, so the operator's flag always survives.
+        """
+        self._spawn(self._async_demand_set_armed(target, armed, now))
+
+    async def _async_demand_set_armed(self, target: str, armed: bool,
+                                      now: float) -> None:
+        runtime = self._runtime
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 20.0
+        while self._demand_running and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        prev = dict(runtime._file.demands.get(target) or {})
+        runtime._file.demands[target] = (
+            rearm_demand_state(prev) if armed else restart_disarm_state(prev)
+        )
+        runtime._schedule_save()
+        # No await between the flip and the reconcile entry → the
+        # reconcile reads the flag we just persisted.
+        await self._async_demand_tick(target, now)
 
     def _member_hits(self, member_list) -> dict:
         """Fresh level match per member rule (snapshot_for recomputes from

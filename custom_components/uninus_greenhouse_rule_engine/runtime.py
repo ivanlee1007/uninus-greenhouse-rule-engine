@@ -84,7 +84,6 @@ from .executor import (
     find_claim_conflicts,
     find_save_conflicts,
     format_claim_conflicts,
-    rearm_demand_state,
     restart_disarm_state,
     target_claims,
 )
@@ -808,23 +807,24 @@ class RuleRuntime:
         """Operator re-arm / disarm surface (WS demand_rearm).
 
         Both directions keep the ``demand_on`` baseline and flip only
-        ``armed`` (restart-disarm semantics): the immediate re-evaluation
+        ``armed`` (restart-disarm semantics): the serialized re-evaluation
         produces the single reconciliation call — disarming an ON demand
         ends the run exactly once; re-arming resumes aggregation (and
         re-asserts ON when a member holds). A gated demand stays frozen;
         the next gated tick resumes from the same baseline, so the state
         never diverges from the target.
+
+        The flip runs inside the executor's serialization (M2-E race
+        fix): an operator disarm issued during an in-flight reconciliation
+        must survive it — the executor waits the mutex out, flips, and
+        re-evaluates in one synchronous stretch. This method returns the
+        REQUEST receipt; ``demands_list`` is the truth read-back.
         """
         members = demand_members(self.groups)
         if target not in members and target not in self._file.demands:
             raise KeyError(f"unknown demand target {target}")
-        prev = self._file.demands.get(target) or {}
-        self._file.demands[target] = (
-            rearm_demand_state(prev) if armed else restart_disarm_state(prev)
-        )
-        self._schedule_save()
-        self._executor.demand_tick_for(target, time.time())
-        return dict(self._file.demands[target])
+        self._executor.demand_set_armed(target, bool(armed), time.time())
+        return {"target": target, "armed": bool(armed), "queued": True}
 
     def threshold_views(self) -> list:
         """Serialized thresholds + ownership flags for the card/WS."""

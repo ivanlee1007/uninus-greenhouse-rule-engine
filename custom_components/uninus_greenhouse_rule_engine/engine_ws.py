@@ -405,4 +405,4 @@ async def ws_demand_rearm(hass: HomeAssistant, connection, msg) -> None:
     except KeyError:
         _send_error(connection, msg["id"], "not_found", "Unknown demand target")
         return
-    connection.send_result(msg["id"], {"target": msg["target"], **state})
+    connection.send_result(msg["id"], state)
