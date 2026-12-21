@@ -387,7 +387,11 @@ async def ws_demands_list(hass: HomeAssistant, connection, msg) -> None:
         vol.Required("type"): f"{DOMAIN}/demand_rearm",
         vol.Required("entry_id"): str,
         vol.Required("target"): str,
-        vol.Required("armed"): vol.Boolean,
+        # PLAIN bool — never vol.Boolean here: voluptuous's Boolean
+        # validator flipped false → true on .223 (every disarm request
+        # arrived as a re-arm; the rc3 "race" observation was this bug).
+        # group_set's plain-bool schema is the proven family pattern.
+        vol.Required("armed"): bool,
     }
 )
 @websocket_api.require_admin
