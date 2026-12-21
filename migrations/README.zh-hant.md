@@ -17,7 +17,7 @@
 | M4-A | 風扇 `uninus-greenhouse-fan` | 語義驗證✓、規則集✓、parity ✓（7/7） | 無 |
 | M4-B | 水質 `uninus-nutrient-tank` | 語義驗證✓、edge 配對確認✓、規則集✓、parity ✓（7/7） | 無（佔位符差異需文件化） |
 | M4-C | 遮陰 `uninus-greenhouse-causal-card` | **暫緩**——遮陰正式主機在另一臺獨立機器（非 .222/.223、無法存取），時間參數俟使用者提供 | 無（duration 由使用者提供） |
-| M4-D | 補水 `uninus-water-control` | 語義驗證✓（含邊界關鍵發現）、**引擎改動✓**（shared_demand 跨群組豁免、266 測試綠）、**規則集✓**（`refill.parity.json`＋`refill.zh-hant.md`；三群組本地驗證通過——跨群組豁免＋含邊界 le/ge＋遲滯 start/stop）、parity 待跑 | 已完成——獨佔閘放行 shared_demand 跨群組聲明 |
+| M4-D | 補水 `uninus-water-control` | 語義驗證✓（含邊界關鍵發現）、**引擎改動✓**（shared_demand 跨群組豁免、266 測試綠）、**規則集✓**（`refill.parity.json`＋`refill.zh-hant.md`；三群組本地驗證通過——跨群組豁免＋含邊界 le/ge＋遲滯 start/stop；字面門檻執行前修正為公尺尺度 1.0/2.0）、**parity ✓（15/15，2026-12-22，.223 rc5）** | 已完成——獨佔閘放行 shared_demand 跨群組聲明 |
 
 ## 關鍵驗證結論（對照原始碼，2026-12-22）
 
@@ -27,6 +27,7 @@
 - **補水告警／refill 邊界為含邊界**（`<=`/`>=`，alarm_group.py:48-52＋測試）——與文件宣稱的 strict 矛盾，**以程式碼為準**；引擎 parity 須用 compare `le`/`ge`（不可用 band）。
 - **風扇狀態門控**（controller.py:101）：fan_state=='off'→OR-on（嚴格 `>`）；=='on'→AND-off（`<=`）；policy 強制 off<=on → 兩規則互斥、first-match 平凡成立。
 - **水質 strict 越界**（alarm.py:63-75）：`value < low` 或 `value > high`，等於門檻不告警——引擎 compare `lt`/`gt` 直接對應 ✓。
+- **M4-D 實測發現**（2026-12-22，.223 rc5）：demand 聚合為 level 驅動——ON/OFF 於狀態變更評估時即由 `demand_tick` 聚合（成員 holds＝新鮮 level match），成員規則 duration 只影響觸發記錄；新 demand 預設解除武裝，須明示 `demand_rearm`（parity 前置）；獨佔閘不豁免停用群組（遺留停用群組佔用目標會阻擋新保存）。詳見 `refill.zh-hant.md`。
 
 ## 完整語義萃取（subagent 報告）
 
