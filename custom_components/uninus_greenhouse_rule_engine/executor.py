@@ -10,8 +10,12 @@ timers and persistence — this module owns the decisions.
 """
 from __future__ import annotations
 
-from const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
-from rules import validate_rule
+try:  # package import (runtime)
+    from .const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
+    from .rules import validate_rule
+except ImportError:  # flat import — unit tests add the component dir
+    from const import ACTUATION_KINDS, PLACEHOLDER_KEYS, PLACEHOLDER_RE
+    from rules import validate_rule
 
 # Action kinds whose ``data`` is a placeholder template. Every other kind
 # carries literal payloads (e.g. cover_set_position's position) and must
@@ -267,10 +271,11 @@ def target_claims(groups) -> dict:
     claims: dict = {}
     for gs in groups or []:
         if isinstance(gs, dict):
-            group_id = str(gs.get("group_id") or "")
+            group_id = str(gs.get("group_id") or gs.get("id") or "")
             raw_rules = gs.get("rules") or []
         else:
-            group_id = str(getattr(gs, "group_id", "") or "")
+            group_id = str(
+                getattr(gs, "group_id", "") or getattr(gs, "id", "") or "")
             raw_rules = getattr(gs, "rules", None) or []
         for raw in raw_rules:
             try:
@@ -362,3 +367,56 @@ def cutoff_call_for(action):
     if action.kind in ("device_turn_on", "shared_demand_on"):
         return ("homeassistant", "turn_off", {"entity_id": action.target})
     return None
+
+
+# --------------------------------------------------------------------------
+# Save-time exclusivity gate (plan §4.6: one drive target, one owning group)
+# --------------------------------------------------------------------------
+
+def _group_gid(gs) -> str:
+    """Group id from a GroupState (.group_id), a RuleGroup (.id) or a dict
+    probe — the three shapes the shell passes in."""
+    if isinstance(gs, dict):
+        return str(gs.get("group_id") or gs.get("id") or "")
+    return str(
+        getattr(gs, "group_id", "") or getattr(gs, "id", "") or "")
+
+
+def find_save_conflicts(incoming, existing_groups) -> list:
+    """Cross-group exclusivity check for ONE incoming group.
+
+    ``incoming`` is anything :func:`target_claims` understands — a
+    validated RuleGroup, a stored GroupState, or a ``{group_id, rules}``
+    probe. The incoming group's own id is skipped: an upsert never
+    conflicts with itself, and same-group duplicates are resolved by the
+    control lane's first-match firewall. Returns the conflict list
+    (empty = save allowed).
+    """
+    incoming_claims = target_claims([incoming])
+    incoming_gid = _group_gid(incoming)
+    conflicts = []
+    for gs in existing_groups or []:
+        gid = _group_gid(gs)
+        if gid == incoming_gid:
+            continue
+        other_claims = target_claims([gs])
+        for entity in sorted(set(incoming_claims) & set(other_claims)):
+            conflicts.append({
+                "entity": entity,
+                "groups": sorted([incoming_gid, gid]),
+                "incoming_claims": [list(e) for e in incoming_claims[entity]],
+                "other_claims": [list(e) for e in other_claims[entity]],
+            })
+    return conflicts
+
+
+def format_claim_conflicts(conflicts, names=None) -> str:
+    """Human-readable conflict summary for error messages (WS + logs)."""
+    names = names or {}
+    parts = []
+    for conflict in conflicts:
+        label = " / ".join(
+            str(names.get(gid, gid)) for gid in conflict["groups"])
+        parts.append(f"{conflict['entity']}（{label}）")
+    return ("drive target conflict — one target belongs to one group: "
+            + "; ".join(parts))

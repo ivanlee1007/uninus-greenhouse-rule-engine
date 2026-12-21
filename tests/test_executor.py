@@ -491,5 +491,62 @@ class TestCutoffCall(unittest.TestCase):
             cutoff_call_for(Action(kind="device_turn_off", target="switch.a")))
 
 
+class TestSaveConflicts(unittest.TestCase):
+    def _rules_claiming(self, *entities):
+        return [
+            validate_rule({
+                "id": f"r{i}", "name": f"r{i}",
+                "conditions": {"logic": "all", "children": [COND]},
+                "actions": [{"kind": "cover_open", "target": e}],
+            })
+            for i, e in enumerate(entities)
+        ]
+
+    def test_conflict_between_groups(self):
+        incoming = {"group_id": "g1", "rules": self._rules_claiming("cover.a")}
+        others = [{"group_id": "g2", "rules": self._rules_claiming("cover.a")}]
+        conflicts = executor.find_save_conflicts(incoming, others)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["entity"], "cover.a")
+        self.assertEqual(conflicts[0]["groups"], ["g1", "g2"])
+
+    def test_upsert_of_same_group_never_conflicts(self):
+        incoming = {"group_id": "g1", "rules": self._rules_claiming("cover.a")}
+        others = [{"group_id": "g1", "rules": self._rules_claiming("cover.a")}]
+        self.assertEqual(executor.find_save_conflicts(incoming, others), [])
+
+    def test_no_overlap_no_conflict(self):
+        incoming = {"group_id": "g1", "rules": self._rules_claiming("cover.a")}
+        others = [{"group_id": "g2", "rules": self._rules_claiming("cover.b")}]
+        self.assertEqual(executor.find_save_conflicts(incoming, others), [])
+
+    def test_rulegroup_id_fallback(self):
+        # target_claims must read .id when .group_id is absent (RuleGroup)
+        from rules import RuleGroup
+        rg = RuleGroup(id="g1", name="群組",
+                       rules=self._rules_claiming("cover.a"))
+        claims = executor.target_claims([rg])
+        self.assertEqual(claims["cover.a"], [("g1", "r0", "cover_open")])
+        others = [{"group_id": "g2", "rules": self._rules_claiming("cover.a")}]
+        conflicts = executor.find_save_conflicts(rg, others)
+        self.assertEqual(len(conflicts), 1)
+
+    def test_invalid_existing_skipped(self):
+        incoming = {"group_id": "g1", "rules": self._rules_claiming("cover.a")}
+        others = [{"group_id": "g2", "rules": [{"bad": "rule"}]}]
+        self.assertEqual(executor.find_save_conflicts(incoming, others), [])
+
+    def test_format_message_names_groups(self):
+        conflicts = [{
+            "entity": "cover.a", "groups": ["g1", "g2"],
+            "incoming_claims": [], "other_claims": [],
+        }]
+        msg = executor.format_claim_conflicts(
+            conflicts, {"g1": "alpha", "g2": "beta"})
+        self.assertIn("cover.a", msg)
+        self.assertIn("alpha", msg)
+        self.assertIn("beta", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

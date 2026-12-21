@@ -79,6 +79,12 @@ from .engine_runtime import (
     suppressed_hits,
 )
 from .engine_store import EngineFile, EngineStore, GroupState, append_record
+from .executor import (
+    find_claim_conflicts,
+    find_save_conflicts,
+    format_claim_conflicts,
+    target_claims,
+)
 from .ha_executor import EntryExecutor
 from .m8_import import M8Import, normalize_m8
 from .rules import (
@@ -111,6 +117,11 @@ class M8Error(Exception):
 
 class AdoptedThresholdError(Exception):
     """A threshold adopted from rollup-causal — written via its own entity."""
+
+
+class ClaimConflictError(ValueError):
+    """Cross-group actuation target conflict (plan §4.6 exclusivity):
+    one drive target belongs to one owning group."""
 
 
 def engine_threshold_unique_id(entry_id: str, threshold_id: str) -> str:
@@ -149,6 +160,7 @@ class RuleRuntime:
         self._entry_data.setdefault("group_entities", {})
         self._entry_data.setdefault("fault_entities", {})
         self._entry_data.setdefault("threshold_entities", {})
+        self._entry_data.setdefault("auto_master_entities", {})
         # M2 executor shell — dispatch/feedback/cutoffs; every decision
         # lives in the pure executor core, this is the thin HA side.
         self._executor = EntryExecutor(self)
@@ -464,6 +476,13 @@ class RuleRuntime:
         """
         group = validate_group(raw)
         gid = group.id
+        # Exclusivity gate (plan §4.6): one drive target, one owning group.
+        others = [gs for g, gs in self._file.groups.items() if g != gid]
+        conflicts = find_save_conflicts(group, others)
+        if conflicts:
+            names = {g: gs.name for g, gs in self._file.groups.items()}
+            names[gid] = group.name
+            raise ClaimConflictError(format_claim_conflicts(conflicts, names))
         old = self._file.groups.get(gid)
         gs = GroupState(
             group_id=gid,
@@ -642,6 +661,11 @@ class RuleRuntime:
         """
         groups, thresholds = parse_engine(payload)
         validate_engine(groups, thresholds)
+        # Exclusivity gate on the whole imported set (it replaces everything).
+        conflicts = find_claim_conflicts(target_claims(groups))
+        if conflicts:
+            names = {g.id: g.name for g in groups}
+            raise ClaimConflictError(format_claim_conflicts(conflicts, names))
         registry = er.async_get(self._hass)
         cleaned = []
         for item in thresholds:
@@ -745,7 +769,14 @@ class RuleRuntime:
             selected = select_m8_imports(candidates, self._file.m8)
             results = []
             for cand in selected:
-                results.append(await self.m8_import(cand["entry_id"]))
+                try:
+                    results.append(await self.m8_import(cand["entry_id"]))
+                except Exception as err:  # noqa: BLE001 — one bad entry
+                    # (claim conflict, unreadable storage) never blocks the
+                    # rest; auto-import is best effort by decision 1.
+                    _LOGGER.warning(
+                        "M8 auto-import skipped %s: %s",
+                        cand.get("title"), err)
             return results
         except Exception:  # noqa: BLE001 — setup must never die on the bridge
             _LOGGER.warning("M8 auto-import failed", exc_info=True)
@@ -768,6 +799,25 @@ class RuleRuntime:
             group_name=group_name or f"M8：{self._rc_title(rc_entry_id)}",
         )
         result = self._adopt_rc_thresholds(rc_entry_id, result)
+        # Exclusivity pre-check BEFORE any mutation: the normalized group
+        # must not claim a drive target another group already owns. The
+        # group's own id (re-import updates in place) never conflicts with
+        # itself.
+        src = result.groups[0] if result.groups else None
+        if src is not None and src.rules:
+            prior = ((self._file.m8 or {}).get("imported") or {}).get(
+                rc_entry_id) or {}
+            gid = str(prior.get("group_id") or "") or src.id
+            others = [
+                gs for g, gs in self._file.groups.items() if g != gid
+            ]
+            conflicts = find_save_conflicts(
+                {"group_id": gid, "rules": list(src.rules)}, others)
+            if conflicts:
+                names = {g: gs.name for g, gs in self._file.groups.items()}
+                names[gid] = src.name
+                raise ClaimConflictError(
+                    format_claim_conflicts(conflicts, names))
         gs = install_m8_import(self._file, rc_entry_id, result, time.time())
         self._after_structure_change()
         return {
@@ -888,6 +938,14 @@ class RuleRuntime:
             lambda gid: self._make_fault_sensor(gid),
             self._entry_data.get("fault_add_entities"), "fault entity",
         )
+        # --- group auto/manual master switches (one per group, bound to
+        #     GroupState.auto_master — decision 6's group-level gate)
+        added += self._reconcile_map(
+            self._entry_data["auto_master_entities"], desired_groups,
+            lambda gid: self._make_auto_master_switch(gid),
+            self._entry_data.get("switch_add_entities"),
+            "auto-master entity",
+        )
         # --- exported-threshold number entities (engine-owned only; an
         #     adopted rollup-causal entity is its own surface — never
         #     duplicated)
@@ -963,6 +1021,10 @@ class RuleRuntime:
     def _make_fault_sensor(self, group_id: str):
         from .binary_sensor import GroupFaultSensor
         return GroupFaultSensor(self._entry, self, group_id)
+
+    def _make_auto_master_switch(self, group_id: str):
+        from .switch import GroupAutoMasterSwitch
+        return GroupAutoMasterSwitch(self._entry, self, group_id)
 
     def _make_threshold_number(self, threshold_id: str):
         from .number import EngineThresholdNumber

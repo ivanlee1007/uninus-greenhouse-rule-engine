@@ -19,7 +19,12 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
-from .runtime import AdoptedThresholdError, M8Error, RuleRuntime
+from .runtime import (
+    AdoptedThresholdError,
+    ClaimConflictError,
+    M8Error,
+    RuleRuntime,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +77,9 @@ async def ws_group_save(hass: HomeAssistant, connection, msg) -> None:
         return
     try:
         group = runtime.save_group(msg["group"])
+    except ClaimConflictError as err:
+        _send_error(connection, msg["id"], "claim_conflict", str(err))
+        return
     except ValueError as err:
         _send_error(connection, msg["id"], "invalid_group", str(err))
         return
@@ -297,6 +305,9 @@ async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
         return
     try:
         result = runtime.import_payload(msg["payload"])
+    except ClaimConflictError as err:
+        _send_error(connection, msg["id"], "claim_conflict", str(err))
+        return
     except ValueError as err:
         _send_error(connection, msg["id"], "invalid_payload", str(err))
         return
@@ -346,6 +357,9 @@ async def ws_m8_import(hass: HomeAssistant, connection, msg) -> None:
         result = await runtime.m8_import(
             msg["rc_entry_id"], group_name=msg.get("group_name")
         )
+    except ClaimConflictError as err:
+        _send_error(connection, msg["id"], "claim_conflict", str(err))
+        return
     except M8Error as err:
         _send_error(connection, msg["id"], "m8_error", str(err))
         return
