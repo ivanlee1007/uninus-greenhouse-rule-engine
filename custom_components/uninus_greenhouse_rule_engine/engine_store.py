@@ -31,6 +31,7 @@ the parse/serialize round-trip touches it.
 Corrupt files degrade to empty state — never block setup (M8 precedent).
 """
 from __future__ import annotations
+import json
 
 import logging
 from dataclasses import dataclass, field
@@ -73,6 +74,19 @@ STORAGE_KEY_PREFIX = f"{DOMAIN}_store_"
 # Ring-buffer cap for hit records (the card's 紀錄 tab). Firing is
 # episode/cooldown-gated, so growth is slow; 200 records ≈ 60 KB.
 MAX_ENGINE_RECORDS = 200
+
+# Aggregation window (2026-12-22): a record whose content identity matches
+# the NEWEST identical record within this many seconds increments that
+# entry's repeat_count instead of appending — repeated identical records
+# (a long cooldown's suppression stream, judgment-lane re-fires) collapse
+# into one annotated entry, keeping the ring buffer for distinct history.
+RECORD_AGGREGATE_WINDOW_SECONDS = 300.0
+
+# Fields excluded from the aggregation identity: the timestamp (each
+# occurrence differs by design), the derived fired-count counter, the
+# repeat counter itself, and the denormalized display names (group_id /
+# rule_id are the keys — a group rename mid-run must not split it).
+_RECORD_IDENTITY_EXCLUDED = ("ts", "fired_count", "repeat_count", "group", "rule")
 
 
 @dataclass
@@ -352,8 +366,35 @@ def serialize_file(engine_file: EngineFile) -> dict:
     }
 
 
-def append_record(records: list, record: dict) -> None:
-    """Append one hit record (oldest first) and trim to the ring cap."""
+def _record_identity(record: dict) -> str:
+    """Content identity for aggregation — everything except the excluded
+    volatile/derived fields (see ``_RECORD_IDENTITY_EXCLUDED``). Cutoff
+    verdicts, condition snapshots and action results all participate."""
+    payload = {k: v for k, v in record.items()
+               if k not in _RECORD_IDENTITY_EXCLUDED}
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def append_record(records: list, record: dict,
+                  *, window: float = RECORD_AGGREGATE_WINDOW_SECONDS) -> None:
+    """Append one hit record (oldest first) and trim to the ring cap.
+
+    Aggregation: when the newest record with the same content identity is
+    within ``window`` seconds, the new record increments that entry's
+    ``repeat_count`` instead of appending. Records are chronological, so
+    the first (newest) identity match decides — an older match is
+    unreachable (the gap only grows). ``repeat_count`` is written only
+    above 1; ``_parse_records`` passes it through untouched.
+    """
+    ident = _record_identity(record)
+    for existing in reversed(records):
+        if _record_identity(existing) != ident:
+            continue
+        gap = float(record.get("ts", 0)) - float(existing.get("ts", 0))
+        if 0 <= gap <= window:
+            existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+            return
+        break
     records.append(record)
     if len(records) > MAX_ENGINE_RECORDS:
         del records[: len(records) - MAX_ENGINE_RECORDS]

@@ -20,12 +20,14 @@ import engine_store
 from engine import new_runtime_entry
 from engine_store import (
     MAX_ENGINE_RECORDS,
+    RECORD_AGGREGATE_WINDOW_SECONDS,
     ENGINE_STORAGE_VERSION,
     EngineFile,
     GroupState,
     append_record,
     parse_file,
     serialize_file,
+    _parse_records,
 )
 from rules import (
     serialize_group,
@@ -310,3 +312,80 @@ class TestRunMarkerPersistence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRecordAggregation(unittest.TestCase):
+    """Repeated identical records collapse into ONE annotated entry
+    (repeat_count) within the aggregate window — 2026-12-22 user request."""
+
+    def _rec(self, ts, **over):
+        rec = {
+            "ts": ts, "group_id": "g1", "group": "G", "rule_id": "r1",
+            "rule": "R", "lane": "control", "edge": False,
+            "cooldown_skipped": True,
+            "conditions": [{"sensor": "s1", "current": 18.8}],
+            "actions": [], "fired_count": 3,
+        }
+        rec.update(over)
+        return rec
+
+    def test_identical_within_window_collapses(self):
+        recs = []
+        for i in range(5):
+            append_record(recs, self._rec(1000.0 + i * 15))
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["repeat_count"], 5)
+        self.assertEqual(recs[0]["ts"], 1000.0)  # first occurrence kept
+
+    def test_gap_beyond_window_starts_new_entry(self):
+        recs = []
+        append_record(recs, self._rec(1000.0))
+        append_record(recs, self._rec(1000.0 + RECORD_AGGREGATE_WINDOW_SECONDS + 1))
+        self.assertEqual(len(recs), 2)
+        self.assertNotIn("repeat_count", recs[0])
+        self.assertNotIn("repeat_count", recs[1])
+
+    def test_different_content_not_aggregated(self):
+        recs = []
+        append_record(recs, self._rec(1000.0))
+        append_record(recs, self._rec(1015.0, conditions=[{"sensor": "s1", "current": 18.9}]))
+        append_record(recs, self._rec(1030.0, cooldown_skipped=False))
+        append_record(recs, self._rec(1045.0, rule_id="r2"))
+        self.assertEqual(len(recs), 4)
+
+    def test_fired_count_and_display_names_excluded_from_identity(self):
+        recs = []
+        append_record(recs, self._rec(1000.0, fired_count=3, group="舊名", rule="舊規則"))
+        append_record(recs, self._rec(1015.0, fired_count=4, group="新名", rule="新規則"))
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["repeat_count"], 2)
+
+    def test_cutoff_verdict_participates_in_identity(self):
+        recs = []
+        append_record(recs, self._rec(1000.0, cutoff={"exceeded_by": 5.0},
+                                      conditions=[], cooldown_skipped=False))
+        append_record(recs, self._rec(1015.0, cutoff={"exceeded_by": 9.0},
+                                      conditions=[], cooldown_skipped=False))
+        self.assertEqual(len(recs), 2)
+
+    def test_identical_cutoff_records_do_aggregate(self):
+        recs = []
+        for i in range(3):
+            append_record(recs, self._rec(1000.0 + i * 10, cutoff={"exceeded_by": 5.0},
+                                          conditions=[], cooldown_skipped=False))
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["repeat_count"], 3)
+
+    def test_ring_cap_still_enforced_with_aggregation(self):
+        recs = []
+        for i in range(250):
+            append_record(recs, self._rec(1000.0 + i * 10, rule_id=f"r{i}"))
+        self.assertLessEqual(len(recs), MAX_ENGINE_RECORDS)
+
+    def test_repeat_count_survives_store_roundtrip(self):
+        recs = []
+        append_record(recs, self._rec(1000.0))
+        append_record(recs, self._rec(1015.0))
+        parsed = _parse_records([dict(r) for r in recs])
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["repeat_count"], 2)
