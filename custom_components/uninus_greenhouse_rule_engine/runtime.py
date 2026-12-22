@@ -57,9 +57,12 @@ from .engine import (
     rule_level_match,
 )
 from .engine_runtime import (
+    UnknownEntityGroupError,
     affected_groups,
     build_record,
     build_threshold_index,
+    check_entity_group_refs,
+    entity_group_references,
     evaluate_entry,
     group_from_state,
     prune_runtime,
@@ -84,11 +87,15 @@ from .rules import (
     parse_engine,
     rule_lane,
     merge_engine,
+    merge_entity_groups,
+    new_id,
     select_export,
     serialize_engine,
+    serialize_entity_group,
     serialize_group,
     serialize_threshold,
     validate_engine,
+    validate_entity_group,
     validate_group,
     validate_threshold,
 )
@@ -114,6 +121,21 @@ class AdoptedThresholdError(Exception):
 class ClaimConflictError(ValueError):
     """Cross-group actuation target conflict (plan §4.6 exclusivity):
     one drive target belongs to one owning group."""
+
+
+class EntityGroupInUseError(ValueError):
+    """An entity group is still referenced by rule actions (decision ★2):
+    deletion is refused until the references are gone. ``references``
+    carries the (group_name, rule_name) list for the card's notice."""
+
+    def __init__(self, group_id: str, references: list):
+        self.group_id = group_id
+        self.references = list(references)
+        detail = "; ".join(
+            f"{gname} / {rname}" for gname, rname in self.references)
+        super().__init__(
+            f"entity group {group_id} is still referenced by: {detail} "
+            "— remove those references first")
 
 
 def engine_threshold_unique_id(entry_id: str, threshold_id: str) -> str:
@@ -465,7 +487,8 @@ class RuleRuntime:
             for reg_entry in er.async_get(self._hass).entities.values()
         }
         return structural_faults(
-            group_from_state(gs), self._file.thresholds, known
+            group_from_state(gs), self._file.thresholds, known,
+            self._file.entity_groups
         )
 
     # ------------------------------------------------------ config mutations
@@ -478,9 +501,15 @@ class RuleRuntime:
         """
         group = validate_group(raw)
         gid = group.id
+        # Entity-group gate (decision ★7 sibling): every action.group must
+        # resolve BEFORE claims/mutation — one bad reference rejects the
+        # whole save (atomic contract).
+        check_entity_group_refs(group, self._file.entity_groups)
         # Exclusivity gate (plan §4.6): one drive target, one owning group.
+        # Group actions claim per member (decision ★2 sibling).
         others = [gs for g, gs in self._file.groups.items() if g != gid]
-        conflicts = find_save_conflicts(group, others)
+        conflicts = find_save_conflicts(group, others,
+                                        self._file.entity_groups)
         if conflicts:
             names = {g: gs.name for g, gs in self._file.groups.items()}
             names[gid] = group.name
@@ -507,6 +536,46 @@ class RuleRuntime:
         self._prune_runtime()
         self._after_structure_change()
         return True
+
+    # ------------------------------------------------ entity-group CRUD
+    def save_entity_group(self, raw: dict) -> dict:
+        """Upsert one entity group (atomic: validate first, mutate second).
+
+        Empty id → fresh 12-hex (same generator as rule groups). Returns
+        the serialized stored row. Members are NOT existence-checked here
+        (a member entity may be created later; dispatch fails that member
+        per-member and the card warns at edit time).
+        """
+        raw = dict(raw or {})
+        if not str(raw.get("id") or "").strip():
+            raw["id"] = new_id()
+        eg = validate_entity_group(raw)
+        row = serialize_entity_group(eg)
+        self._file.entity_groups[row["id"]] = row
+        self._after_structure_change()
+        return row
+
+    def delete_entity_group(self, group_id: str) -> bool:
+        """Delete one entity group — REFUSED while any rule action still
+        references it (decision ★2): the error carries the referencing
+        (group, rule) list so the card can name the offenders."""
+        if group_id not in self._file.entity_groups:
+            return False
+        refs = entity_group_references(
+            list(self._file.groups.values()), group_id)
+        if refs:
+            raise EntityGroupInUseError(group_id, refs)
+        del self._file.entity_groups[group_id]
+        self._after_structure_change()
+        return True
+
+    def entity_groups_payload(self) -> list:
+        """Stored entity groups for the card's Entity 群組 surface —
+        sorted by (name, id) for a stable UI order."""
+        rows = [dict(row) for row in self._file.entity_groups.values()]
+        rows.sort(key=lambda r: (str(r.get("name") or ""),
+                                 str(r.get("id") or "")))
+        return rows
 
     def set_group_flag(self, group_id: str, *, enabled=None, auto_master=None):
         """Toggle a group flag; returns the updated GroupState (or None)."""
@@ -647,11 +716,17 @@ class RuleRuntime:
             scope = {"group_ids": group_ids, "threshold_mode": threshold_mode}
             if threshold_mode == "selected":
                 scope["threshold_ids"] = threshold_ids
-        return serialize_engine(
+        payload = serialize_engine(
             groups, thresholds,
             exported_at=time.time(), source_entry=self._entry.title,
             partial=partial, scope=scope,
         )
+        # Decision ★7: entity_groups always ride the FULL export — they
+        # are small and cross-cutting; a partial group filter never hides
+        # them, and imports merge them back by id.
+        payload["entity_groups"] = [
+            dict(row) for row in self._file.entity_groups.values()]
+        return payload
 
     def import_payload(self, payload: dict, mode: str = "replace") -> dict:
         """Import an envelope atomically: parse + validate the whole
@@ -670,6 +745,12 @@ class RuleRuntime:
             raise ValueError(f"unsupported import mode {mode!r}")
         groups, thresholds = parse_engine(payload)
         validate_engine(groups, thresholds)
+        # Entity groups (decision ★7): merge by id over the stored set —
+        # an envelope WITHOUT the section leaves them untouched (legacy /
+        # partial exports must never silently delete them). Invalid rows
+        # raise HERE, before any mutation (atomic contract).
+        merged_entity_groups = merge_entity_groups(
+            self._file.entity_groups, payload.get("entity_groups") or [])
         registry = er.async_get(self._hass)
         cleaned = []
         for item in thresholds:
@@ -687,17 +768,23 @@ class RuleRuntime:
         if mode == "merge":
             final_groups, final_thresholds = merge_engine(
                 self.groups, self._file.thresholds, groups, cleaned)
-            conflicts = find_claim_conflicts(target_claims(final_groups))
+            conflicts = find_claim_conflicts(
+                target_claims(final_groups, merged_entity_groups))
             if conflicts:
                 names = {g.id: g.name for g in final_groups}
                 raise ClaimConflictError(format_claim_conflicts(conflicts, names))
         else:
             # Exclusivity gate on the whole imported set (it replaces everything).
-            conflicts = find_claim_conflicts(target_claims(groups))
+            conflicts = find_claim_conflicts(
+                target_claims(groups, merged_entity_groups))
             if conflicts:
                 names = {g.id: g.name for g in groups}
                 raise ClaimConflictError(format_claim_conflicts(conflicts, names))
             final_groups, final_thresholds = groups, cleaned
+        for group in final_groups:
+            # Every imported group's action.group must resolve in the
+            # MERGED entity-group set (existing + imported).
+            check_entity_group_refs(group, merged_entity_groups)
         self._file.groups = {
             g.id: GroupState(
                 group_id=g.id, name=g.name, enabled=g.enabled,
@@ -706,6 +793,7 @@ class RuleRuntime:
             for g in final_groups
         }
         self._file.thresholds = final_thresholds
+        self._file.entity_groups = merged_entity_groups
         # Imported content is new content: fresh episodes for the imported
         # groups only (a merge must not reset untouched groups' history).
         for group in groups:
@@ -714,7 +802,8 @@ class RuleRuntime:
         self._after_structure_change()
         return {"groups": len(final_groups), "thresholds": len(final_thresholds),
                 "mode": mode, "imported_groups": len(groups),
-                "imported_thresholds": len(cleaned)}
+                "imported_thresholds": len(cleaned),
+                "entity_groups": len(merged_entity_groups)}
 
     def _prune_runtime(self) -> None:
         live = {r.id for gs in self._file.groups.values() for r in gs.rules}
