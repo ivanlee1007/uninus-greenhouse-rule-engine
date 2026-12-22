@@ -148,6 +148,30 @@ class TestEvaluateEntry(unittest.TestCase):
         self.assertFalse(ev.hits[0].actionable)
         self.assertEqual(len(fires), 1)
 
+    def test_judgment_hit_stays_actionable_with_d5_off(self):
+        # v0.7.1 dispatch gate: judgment-lane hits (no actuation kinds)
+        # keep actionable=True with D5 off — their service/event actions
+        # must still dispatch (MANUAL §2.2: 研判類動作不受 D5 閘控).
+        group = mk_group([mk_rule(actions=JUDGMENT_ACTIONS, cooldown=0)])
+        runtime: dict = {}
+        _, ev, fires = evaluate_entry([group], {"sensor.x": "40"}, {},
+                                      runtime, 1000.0,
+                                      actuation_enabled=False)[0]
+        self.assertEqual(len(fires), 1)
+        self.assertEqual(fires[0].lane, "judgment")
+        self.assertTrue(fires[0].actionable)
+
+    def test_control_hit_not_actionable_when_group_manual(self):
+        # v0.7.1 dispatch gate: group auto_master off (manual pause) →
+        # the control hit still audits (fires) but loses drive permission.
+        group = mk_group([mk_rule(actions=CONTROL_ACTIONS, cooldown=0)],
+                         auto_master=False)
+        runtime: dict = {}
+        _, ev, fires = evaluate_entry([group], {"sensor.x": "40"}, {},
+                                      runtime, 1000.0)[0]
+        self.assertEqual(len(fires), 1)
+        self.assertFalse(fires[0].actionable)
+
     def test_disabled_group_skipped(self):
         group = mk_group([mk_rule(cooldown=0)], enabled=False)
         runtime: dict = {}

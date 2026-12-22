@@ -482,12 +482,18 @@ class RuleRuntime:
         """One fire → ring-buffer record + bus event + (M2) background
         dispatch of the rule's action sequence.
 
-        The audit trail is not gated by D5; device actuation is — encoded
-        in fire membership itself (control-lane hits only fire when D5 and
-        the group's auto_master are on; judgment-lane hits fire always and
-        carry no actuation kinds), matching serialize_hit's would_execute
-        projection. The record's action entries start as ``record-only``
-        placeholders and are replaced live by the dispatch task.
+        The audit trail is not gated by D5: every fire lands a record and
+        a bus event (M8 parity). Device dispatch IS gated — since v0.7.1
+        the ``actionable`` drive permission (D5 + group auto_master, the
+        same flag serialize_hit projects as would_execute) gates the
+        dispatch call itself. Before v0.7.1 the flag was computed and
+        projected but never consumed by the dispatch chain, so a D5-off
+        control fire still drove devices — contrary to the manual (§2.2)
+        and this docstring's own claim. Judgment-lane hits are actionable
+        by construction (their actions carry no actuation kinds) and always
+        dispatch. A gated-off control fire keeps its ``record-only`` action
+        entries — the honest "would have driven" audit the manual promises;
+        an ungated fire's entries are replaced live by the dispatch task.
         """
         row = self._file.runtime.get(hit.rule.id) or {}
         record = build_record(group, hit, now, row)
@@ -495,7 +501,8 @@ class RuleRuntime:
         self._hass.bus.async_fire(
             EVENT_RULE_FIRED, {"entry_id": self._entry.entry_id, **record}
         )
-        self._executor.schedule_hit(group, hit, record, now)
+        if hit.actionable:
+            self._executor.schedule_hit(group, hit, record, now)
 
     def _record_suppressed(self, group, hit, now: float) -> None:
         """A cooldown-blocked hit that WOULD have had a side effect → audit
