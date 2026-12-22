@@ -136,7 +136,10 @@ async def ws_entity_groups_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/entity_group_save",
         vol.Required("entry_id"): str,
-        vol.Optional("id", default=""): str,
+        # NOT "id": HA's WS envelope owns the ``id`` key (the frontend
+        # overwrites it with its own numeric counter), so a payload field
+        # named id always fails str validation — field-proven in rc1/rc2.
+        vol.Optional("group_id", default=""): str,
         vol.Required("name"): str,
         vol.Required("members"): [str],
     }
@@ -151,7 +154,7 @@ async def ws_entity_group_save(hass: HomeAssistant, connection, msg) -> None:
         return
     try:
         row = runtime.save_entity_group({
-            "id": msg.get("id") or "",
+            "id": msg.get("group_id") or "",
             "name": msg["name"],
             "members": msg["members"],
         })

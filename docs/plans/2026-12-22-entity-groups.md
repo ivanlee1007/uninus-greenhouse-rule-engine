@@ -61,7 +61,7 @@
 
 卡片 `uninus-greenhouse-rule-engine-card/src/`：`engine-model.js`（純層：normalizeCardConfig／entityCandidates／fmtHit／fmtActionStatus／groupsReferencingSensor／validateStaged／parseClaimConflict…）、`engine-card.js`（分頁、`_bind` 事件委派、儲存批次 thresholds_save＋group_delete＋group_save、picker `ep-*`、`_entLabel` resolver）。
 
-**家族長期教訓（實作時逐條對照）**：WS schema 嚴禁用 `vol.Boolean`（false→true 翻轉 bug）用 plain `bool`；純模塊被 HA shell 可達時必頇用 family try／except 雙 import 型態；`_bind` 內嚴禁同步呼叫 `_render()`／`_markDirty()`（递歸冻结）；picker 彈層 CSS 嚴禁用 `.rc` 前綴（彈層挂在 shadowRoot）；互動態顏色嚴禁硬編碼深色系（v0.4.2 淺色主題教訓）；UI 變更必頇雙主題截圖＋vision 驗證；`.222` _production 嚴禁觸碰；`.223` 不可驅動真實 cover（用 input_boolean fixture）；episode latch（field 測試要 cycle 過門檻才會重新 fire）；`.223` 核心時鐘約落後 10 分（信 `get_states` 不信 wall-clock）；public repo 不得出現 production IP／token／農場 entity 名（本計畫與文件皆不引用農場機截圖內容）。
+**家族長期教訓（實作時逐條對照）**：WS schema 嚴禁用 `vol.Boolean`（false→true 翻轉 bug）用 plain `bool`；WS schema 欄位名严禁→嚴禁用 `id`／`type`（與 HA WS envelope 鍵碰撞——前端以數字計數器覆寫 envelope id，`vol.Optional("id"): str` 必定驗證失敗；用 `group_id`，rc3 實機證明）；純模塊被 HA shell 可達時必頇用 family try／except 雙 import 型態；`_bind` 內嚴禁同步呼叫 `_render()`／`_markDirty()`（递歸冻结）；picker 彈層 CSS 嚴禁用 `.rc` 前綴（彈層挂在 shadowRoot）；互動態顏色嚴禁硬編碼深色系（v0.4.2 淺色主題教訓）；UI 變更必頇雙主題截圖＋vision 驗證；`.222` _production 嚴禁觸碰；`.223` 不可驅動真實 cover（用 input_boolean fixture）；episode latch（field 測試要 cycle 過門檻才會重新 fire）；`.223` 核心時鐘約落後 10 分（信 `get_states` 不信 wall-clock）；public repo 不得出現 production IP／token／農場 entity 名（本計畫與文件皆不引用農場機截圖內容）。
 
 ---
 
@@ -97,7 +97,7 @@
 | type | 請求 | 結果／錯誤碼 |
 |---|---|---|
 | `{DOMAIN}/entity_groups_list` | entry_id | `{entity_groups: [serialize_entity_group...]}` |
-| `{DOMAIN}/entity_group_save` | entry_id, id?, name, members | 成功回存檔後群組；`invalid_group`（ValueError） |
+| `{DOMAIN}/entity_group_save` | entry_id, group_id?, name, members | 成功回存檔後群組；`invalid_group`（ValueError） |
 | `{DOMAIN}/entity_group_delete` | entry_id, group_id | 成功回 `{group_id}`；`group_in_use`（含引用清單）、`not_found` |
 
 `group_save`／`engine_import` 路徑：action.group 引用不存在 → 新錯誤碼 `unknown_entity_group`。
