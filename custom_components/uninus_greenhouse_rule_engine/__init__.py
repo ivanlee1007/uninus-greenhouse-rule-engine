@@ -159,6 +159,7 @@ async def _async_handle_entry_update(
         # Options-only: sync views and rewrite entity state in place.
         entry_data["_snapshot"] = current
         runtime.evaluate(execute=False)
+        runtime.resync_backup()  # v0.5.0: re-read backup options live
         for key in (
             "rule_entities", "group_entities", "fault_entities",
             "threshold_entities",

@@ -81,6 +81,29 @@ DEFAULT_NAME = "溫室規則引擎"
 # surfaced but gates nothing until M2's executor lands.
 CONF_ACTUATION_ENABLED = "actuation_enabled"
 
+# Auto-backup (v0.5.0): periodic full-file snapshots of the engine storage
+# payload to a config-relative directory, rotating the newest `keep` per
+# entry. Degraded/partial storage is NEVER backed up (EngineStore guard).
+CONF_BACKUP_ENABLED = "backup_enabled"
+CONF_BACKUP_INTERVAL_MINUTES = "backup_interval_minutes"
+CONF_BACKUP_KEEP = "backup_keep"
+CONF_BACKUP_DIR = "backup_dir"
+DEFAULT_BACKUP_INTERVAL_MINUTES = 360
+DEFAULT_BACKUP_KEEP = 5
+DEFAULT_BACKUP_DIR = "backups/uninus_greenhouse_rule_engine"
+
+
+def clamp_int_option(value, default: int, lo: int, hi: int) -> int:
+    """Clamp a user-entered int option into [lo, hi]; non-ints → default.
+
+    Shared by the options flow (box-mode number widgets accept out-of-range
+    typing) and the runtime properties (hand-edited options)."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
 # --- Runtime / events ---------------------------------------------------------
 # Bus event fired for every rule fire (M8 parity: the audit trail is not
 # gated by D5 — only device actuation is, and that lands in M2).

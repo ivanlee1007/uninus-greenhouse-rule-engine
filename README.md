@@ -73,3 +73,23 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 診斷：`storage_health` WS 回傳 degraded／parse_issues／quarantine_path／各節
 計數；啟動時以 INFO 記錄儲存版本與計數。
+
+## 自動備份（v0.5.0）
+
+整合「設定」（options flow）啟用後，引擎會週期性把**整份儲存檔**備份到指定目錄：
+
+- **內容**：`serialize_file` 完整 payload（groups／thresholds／runtime／records／
+  m8／demands／entity_groups）——可直接 `parse_file`，即還原即用
+- **檔名**：`engine-<entry_id>-<YYYYMMDD-HHMMSS>.json`（逐 entry 前綴——輪換
+  只刪本 entry 的舊檔，不碰其他 entry）
+- **輪換**：保留最新 `keep` 組（預設 5，可設 1–50）
+- **週期**：預設每 360 分鐘（可設 1–10080）；純間隔——啟動時不備份（防止
+  頻繁 重啟耗掉輪換名額）
+- **安全守衛**：degraded／部分載入狀態**永不備份**（避免把損失備份進去、
+  排擠掉好備份）
+- **原子寫入**：tmp＋os.replace
+- **還原**：把備份檔內容作為 engine 檔案資料還原（或請管理員處理）；
+  目錄預設 `<config>/backups/uninus_greenhouse_rule_engine`
+
+選項：`backup_enabled`／`backup_interval_minutes`／`backup_keep`／`backup_dir`。
+狀態經 `storage_health` WS 可見（backup_enabled／last_backup／backup_files）。

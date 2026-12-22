@@ -6,9 +6,11 @@ buffer. Group identity (name) lives in config subentries; everything
 toggleable lives here so switch writes never touch the entry registry.
 """
 import asyncio
+import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -606,3 +608,99 @@ class TestEnvelopeNormalization(unittest.TestCase):
             self.assertTrue(store.degraded)
             asyncio.run(store.async_save(ef))
             self.assertEqual(len(store._store.saved), 0)
+
+
+class TestEngineBackup(unittest.TestCase):
+    """v0.5.0: periodic full-file backups — parseable snapshots, per-entry
+    rotation, and the degraded-state guard (never enshrine a loss)."""
+
+    def _make(self, tmpdir):
+        class FakeConfig:
+            def path(self, *parts):
+                p = os.path.join(tmpdir, *parts)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                return p
+
+        class FakeHass:
+            config = FakeConfig()
+
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        class FakeStore:
+            def __init__(self, hass, minor, key):
+                self.key = key
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, data):
+                pass
+
+            async def async_remove(self):
+                pass
+
+        original = engine_store._EngineFileStore
+        engine_store._EngineFileStore = FakeStore
+        try:
+            store = engine_store.EngineStore(FakeHass(), "eid1")
+        finally:
+            engine_store._EngineFileStore = original
+        return store
+
+    def test_backup_writes_parseable_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
+            self.assertIsNotNone(res)
+            self.assertTrue(os.path.exists(res["path"]))
+            self.assertIn("engine-eid1-", os.path.basename(res["path"]))
+            with open(res["path"], encoding="utf-8") as fh:
+                data = json.load(fh)
+            ef2 = engine_store.parse_file(data)  # restorable round-trip
+            self.assertEqual(ef2.version, engine_store.ENGINE_STORAGE_VERSION)
+            self.assertEqual(ef2.parse_issues, [])
+
+    def test_rotation_keeps_newest_n(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            ef = engine_store.EngineFile()
+            for _ in range(3):
+                asyncio.run(store.async_backup(ef, "bk", 2))
+                time.sleep(1.05)  # second-resolution stamps must differ
+            directory = os.path.join(tmp, "bk")
+            files = sorted(f for f in os.listdir(directory) if f.endswith(".json"))
+            self.assertEqual(len(files), 2)
+            self.assertTrue(all("engine-eid1-" in f for f in files))
+
+    def test_rotation_never_touches_other_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            ef = engine_store.EngineFile()
+            asyncio.run(store.async_backup(ef, "bk", 5))
+            directory = os.path.join(tmp, "bk")
+            other = os.path.join(directory, "engine-OTHERENTRY-20200101-000000.json")
+            with open(other, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            asyncio.run(store.async_backup(ef, "bk", 1))
+            files = sorted(f for f in os.listdir(directory) if f.endswith(".json"))
+            self.assertIn("engine-OTHERENTRY-20200101-000000.json", files)
+            self.assertEqual(
+                len([f for f in files if f.startswith("engine-eid1-")]), 1
+            )
+
+    def test_degraded_state_never_backed_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            store._degraded = True
+            res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
+            self.assertIsNone(res)
+            directory = os.path.join(tmp, "bk")
+            self.assertFalse(os.path.exists(directory) and os.listdir(directory))
+
+    def test_parse_issues_state_never_backed_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            store._parse_issues = ["group g1 rule #1: junk — rule skipped"]
+            res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
+            self.assertIsNone(res)

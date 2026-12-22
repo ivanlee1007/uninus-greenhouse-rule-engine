@@ -20,7 +20,20 @@ from homeassistant.config_entries import ConfigFlow, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import CONF_ACTUATION_ENABLED, CONF_NAME, DEFAULT_NAME, DOMAIN
+from .const import (
+    CONF_ACTUATION_ENABLED,
+    CONF_BACKUP_DIR,
+    CONF_BACKUP_ENABLED,
+    CONF_BACKUP_INTERVAL_MINUTES,
+    CONF_BACKUP_KEEP,
+    CONF_NAME,
+    DEFAULT_BACKUP_DIR,
+    DEFAULT_BACKUP_INTERVAL_MINUTES,
+    DEFAULT_BACKUP_KEEP,
+    DEFAULT_NAME,
+    DOMAIN,
+    clamp_int_option,
+)
 
 
 class RuleEngineConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -62,14 +75,58 @@ class RuleEngineOptionsFlow(OptionsFlow):
             new_options[CONF_ACTUATION_ENABLED] = bool(
                 user_input.get(CONF_ACTUATION_ENABLED, False)
             )
+            # v0.5.0 auto-backup options — clamped server-side (the box-mode
+            # number widget accepts out-of-range typing).
+            new_options[CONF_BACKUP_ENABLED] = bool(
+                user_input.get(CONF_BACKUP_ENABLED, False)
+            )
+            new_options[CONF_BACKUP_INTERVAL_MINUTES] = clamp_int_option(
+                user_input.get(CONF_BACKUP_INTERVAL_MINUTES),
+                DEFAULT_BACKUP_INTERVAL_MINUTES, 1, 10080,
+            )
+            new_options[CONF_BACKUP_KEEP] = clamp_int_option(
+                user_input.get(CONF_BACKUP_KEEP), DEFAULT_BACKUP_KEEP, 1, 50,
+            )
+            new_options[CONF_BACKUP_DIR] = (
+                str(user_input.get(CONF_BACKUP_DIR) or "").strip()
+                or DEFAULT_BACKUP_DIR
+            )
             return self.async_create_entry(title="", data=new_options)
         current = self.config_entry.options or {}
         # Never default=None (the number/bool widget crashes on null): the
-        # default is always a real bool here.
+        # default is always a real value here.
         fields: dict[Any, Any] = {
             vol.Optional(
                 CONF_ACTUATION_ENABLED,
                 default=bool(current.get(CONF_ACTUATION_ENABLED, False)),
-            ): selector.BooleanSelector()
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_BACKUP_ENABLED,
+                default=bool(current.get(CONF_BACKUP_ENABLED, False)),
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                CONF_BACKUP_INTERVAL_MINUTES,
+                default=int(current.get(
+                    CONF_BACKUP_INTERVAL_MINUTES, DEFAULT_BACKUP_INTERVAL_MINUTES,
+                )),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=1, max=10080, step=1,
+                    mode=selector.NumberSelectorMode.BOX,
+                    unit_of_measurement="minutes",
+                )
+            ),
+            vol.Optional(
+                CONF_BACKUP_KEEP,
+                default=int(current.get(CONF_BACKUP_KEEP, DEFAULT_BACKUP_KEEP)),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=1, max=50, step=1, mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(
+                CONF_BACKUP_DIR,
+                default=str(current.get(CONF_BACKUP_DIR) or DEFAULT_BACKUP_DIR),
+            ): selector.TextSelector(),
         }
         return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))

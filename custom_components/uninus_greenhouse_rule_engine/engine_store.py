@@ -32,6 +32,7 @@ Corrupt files degrade to empty state — never block setup (M8 precedent).
 """
 from __future__ import annotations
 import json
+import os
 import time
 
 import logging
@@ -662,6 +663,64 @@ class EngineStore:
             _LOGGER.warning(
                 "Could not quarantine engine file for entry %s",
                 self._entry_id, exc_info=True,
+            )
+            return None
+
+    async def async_backup(self, engine_file: EngineFile, backup_dir: str,
+                           keep: int) -> dict | None:
+        """Snapshot the ENTIRE engine file to ``backup_dir`` (v0.5.0).
+
+        The backup payload is ``serialize_file`` output — directly
+        ``parse_file``-able, i.e. restorable. Rotation keeps the newest
+        ``keep`` snapshots PER ENTRY (filename prefix ``engine-<entry_id>-``
+        so one entry's rotation never touches another's files). Atomic
+        write (tmp + os.replace).
+
+        Guard: a degraded/partial load is NEVER backed up — the in-memory
+        file would enshrine the loss and rotate good snapshots out.
+
+        Returns ``{"path", "kept"}`` or None when skipped/failed."""
+        if self._degraded or self._parse_issues:
+            _LOGGER.warning(
+                "Backup skipped for entry %s — storage degraded/partial; "
+                "backing it up would enshrine a loss",
+                self._entry_id,
+            )
+            return None
+        try:
+            payload = serialize_file(engine_file)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            directory = self._hass.config.path(backup_dir)
+            path = os.path.join(directory, f"engine-{self._entry_id}-{stamp}.json")
+
+            def _write() -> int:
+                os.makedirs(directory, exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False)
+                os.replace(tmp, path)
+                n_keep = max(1, int(keep))
+                prefix = f"engine-{self._entry_id}-"
+                files = sorted(
+                    f for f in os.listdir(directory)
+                    if f.startswith(prefix) and f.endswith(".json")
+                )
+                for old in files[:-n_keep]:
+                    try:
+                        os.unlink(os.path.join(directory, old))
+                    except OSError:
+                        pass
+                return len(files[-n_keep:])
+
+            kept = await self._hass.async_add_executor_job(_write)
+            _LOGGER.info(
+                "Engine backup for entry %s written: %s (%d kept)",
+                self._entry_id, path, kept,
+            )
+            return {"path": path, "kept": kept}
+        except Exception:
+            _LOGGER.warning(
+                "Engine backup failed for entry %s", self._entry_id, exc_info=True
             )
             return None
 

@@ -32,22 +32,36 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import time
+from datetime import timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 
 from .const import (
     CONVERGENCE_TICK_SECONDS,
     CONF_ACTUATION_ENABLED,
+    CONF_BACKUP_DIR,
+    CONF_BACKUP_ENABLED,
+    CONF_BACKUP_INTERVAL_MINUTES,
+    CONF_BACKUP_KEEP,
+    DEFAULT_BACKUP_DIR,
+    DEFAULT_BACKUP_INTERVAL_MINUTES,
+    DEFAULT_BACKUP_KEEP,
     DOMAIN,
     EVENT_RULE_FIRED,
     REBUILD_REFRESH_DELAY,
     SAVE_DEBOUNCE_SECONDS,
+    clamp_int_option,
 )
 from .engine import (
     build_sensor_index,
@@ -168,6 +182,9 @@ class RuleRuntime:
         self._file = engine_file
         self._running = False
         self._unsub_state: Any = None
+        # v0.5.0 auto-backup: interval unsub + last result (storage_health)
+        self._backup_unsub: Any = None
+        self._last_backup: dict | None = None
         self._tick_unsub: Any = None
         self._save_unsub: Any = None
         self._refresh_unsub: Any = None
@@ -195,6 +212,33 @@ class RuleRuntime:
     def actuation_enabled(self) -> bool:
         """D5 (entry option, default OFF). M1 surfaces it; M2 gates with it."""
         return bool((self._entry.options or {}).get(CONF_ACTUATION_ENABLED, False))
+
+    # ------------------------------------------------- auto-backup (v0.5.0)
+    @property
+    def backup_enabled(self) -> bool:
+        """Periodic full-file backup on/off (entry option, default OFF)."""
+        return bool((self._entry.options or {}).get(CONF_BACKUP_ENABLED, False))
+
+    @property
+    def backup_interval_minutes(self) -> int:
+        return clamp_int_option(
+            (self._entry.options or {}).get(CONF_BACKUP_INTERVAL_MINUTES),
+            DEFAULT_BACKUP_INTERVAL_MINUTES, 1, 10080,
+        )
+
+    @property
+    def backup_keep(self) -> int:
+        return clamp_int_option(
+            (self._entry.options or {}).get(CONF_BACKUP_KEEP),
+            DEFAULT_BACKUP_KEEP, 1, 50,
+        )
+
+    @property
+    def backup_dir(self) -> str:
+        return (
+            str((self._entry.options or {}).get(CONF_BACKUP_DIR) or "").strip()
+            or DEFAULT_BACKUP_DIR
+        )
 
     @property
     def groups(self):
@@ -258,6 +302,7 @@ class RuleRuntime:
         self._rebuild_entities()
         self._resubscribe()
         self._schedule_tick()
+        self._schedule_backup()
         self._entry.async_on_unload(self._stop_tracking)
         self.evaluate(execute=False)
 
@@ -281,6 +326,13 @@ class RuleRuntime:
             "thresholds": len(self._file.thresholds),
             "records": len(self._file.records),
             "entity_groups": len(self._file.entity_groups),
+            # v0.5.0 auto-backup status
+            "backup_enabled": self.backup_enabled,
+            "backup_interval_minutes": self.backup_interval_minutes,
+            "backup_keep": self.backup_keep,
+            "backup_dir": self.backup_dir,
+            "last_backup": self._last_backup,
+            "backup_files": self._backup_file_count(),
         }
 
     def storage_reset(self) -> dict:
@@ -302,6 +354,7 @@ class RuleRuntime:
         await self._store.async_save(self._file)
 
     def _stop_tracking(self) -> None:
+        self._cancel_backup()
         if self._unsub_state is not None:
             self._unsub_state()
             self._unsub_state = None
@@ -421,6 +474,53 @@ class RuleRuntime:
         self._tick_unsub = async_call_later(
             self._hass, CONVERGENCE_TICK_SECONDS, self._on_tick
         )
+
+    # ------------------------------------------------------ auto-backup (v0.5.0)
+    def _schedule_backup(self) -> None:
+        """(Re)schedule the periodic full-file backup from entry options.
+
+        Pure interval — the first backup lands one interval after enable /
+        restart. There is deliberately NO startup backup so frequent
+        restarts cannot burn the rotation slots (keep=N stays time-based).
+        A degraded/partial storage is never backed up (EngineStore guard).
+        """
+        self._cancel_backup()
+        if not self.backup_enabled or not self._running:
+            return
+        self._backup_unsub = async_track_time_interval(
+            self._hass, self._on_backup_tick,
+            timedelta(minutes=self.backup_interval_minutes),
+        )
+
+    def _cancel_backup(self) -> None:
+        if self._backup_unsub is not None:
+            self._backup_unsub()
+            self._backup_unsub = None
+
+    async def _on_backup_tick(self, _now) -> None:
+        if not self._running:
+            return
+        result = await self._store.async_backup(
+            self._file, self.backup_dir, self.backup_keep
+        )
+        if result:
+            self._last_backup = result
+
+    def resync_backup(self) -> None:
+        """Re-read backup options and reschedule (options-flow update)."""
+        self._schedule_backup()
+
+    def _backup_file_count(self) -> int:
+        """Per-entry backup files present in the backup dir (best effort)."""
+        try:
+            directory = self._hass.config.path(self.backup_dir)
+            prefix = f"engine-{self._entry.entry_id}-"
+            return len([
+                f for f in os.listdir(directory)
+                if f.startswith(prefix) and f.endswith(".json")
+            ])
+        except Exception:
+            return 0
 
     @callback
     def _on_tick(self, _now) -> None:
