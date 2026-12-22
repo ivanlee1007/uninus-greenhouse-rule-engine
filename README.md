@@ -93,6 +93,11 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 選項：`backup_enabled`／`backup_interval_minutes`／`backup_keep`／`backup_dir`。
 
+**還原功能（v0.6.2）**：`engine_restore` WS——接受整機備份檔（serialize_file
+payload），parse_file 驗證後還原；破壞性操作（覆蓋所有設定），卡片側（v0.9.2）
+打字 RESTORE 確認；還原前解凍（還原即恢復路徑）；`storage_health` 新增
+`engine_version`（manifest 版本，供卡片說明頁顯示）。
+
 **v0.6.1 — 重新發布（功能代碼同 v0.6.0）**：v0.6.0 首次發布時 tag 誤指舊 commit，
 Marketplace 快取了錯誤內容且「已安裝同版本」會跳過下載——v0.6.1 強制重新下載正確代碼。
 

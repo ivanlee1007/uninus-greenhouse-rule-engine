@@ -567,3 +567,30 @@ async def ws_backup_now(hass: HomeAssistant, connection, msg) -> None:
         connection.send_result(msg["id"], {"ok": False, "reason": "degraded"})
         return
     connection.send_result(msg["id"], {"ok": True, **result})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/engine_restore",
+        vol.Required("entry_id"): str,
+        vol.Required("payload"): dict,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_engine_restore(hass: HomeAssistant, connection, msg) -> None:
+    """Restore the entire entry state from a backup file（還原, v0.6.2）.
+
+    Destructive — the card gates it behind a typed confirm token. The
+    payload is a serialize_file backup; parse_file migrates + validates it
+    (structural corruption → invalid_backup error)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        result = await runtime.restore(msg["payload"])
+    except ValueError as e:
+        _send_error(connection, msg["id"], "invalid_backup", f"備份檔無效：{e}")
+        return
+    connection.send_result(msg["id"], result)

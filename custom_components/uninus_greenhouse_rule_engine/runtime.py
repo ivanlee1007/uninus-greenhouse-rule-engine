@@ -31,6 +31,7 @@ drops it).
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import time
@@ -93,6 +94,7 @@ from .engine_store import (
     EngineStore,
     GroupState,
     append_record,
+    parse_file,
 )
 from .executor import (
     demand_members,
@@ -167,6 +169,25 @@ def engine_threshold_unique_id(entry_id: str, threshold_id: str) -> str:
     return uuid5(
         NAMESPACE_URL, f"{DOMAIN}:threshold:{entry_id}:{threshold_id}"
     ).hex
+
+
+_MANIFEST_VERSION: str | None = None
+
+
+def _engine_version() -> str:
+    """Integration version from manifest.json (cached at first call).
+
+    The manifest ships beside the code, so this is the authoritative
+    runtime version for the card's about-tab display (v0.9.2)."""
+    global _MANIFEST_VERSION
+    if _MANIFEST_VERSION is None:
+        try:
+            path = os.path.join(os.path.dirname(__file__), "manifest.json")
+            with open(path, encoding="utf-8") as fh:
+                _MANIFEST_VERSION = str(json.load(fh).get("version") or "unknown")
+        except Exception:  # pragma: no cover — the manifest always ships
+            _MANIFEST_VERSION = "unknown"
+    return _MANIFEST_VERSION
 
 
 class RuleRuntime:
@@ -322,6 +343,7 @@ class RuleRuntime:
             "parse_issues": store.parse_issues,
             "quarantine_path": store.quarantine_path,
             "storage_version": ENGINE_STORAGE_VERSION,
+            "engine_version": _engine_version(),
             "groups": len(self._file.groups),
             "thresholds": len(self._file.thresholds),
             "records": len(self._file.records),
@@ -340,6 +362,41 @@ class RuleRuntime:
         confirm token). Returns the post-reset health view."""
         self._store.reset_freeze()
         return self.storage_health()
+
+    async def restore(self, payload: dict) -> dict:
+        """Replace the entire entry state from a backup file (v0.6.2).
+
+        Destructive + explicit (WS-gated; the card confirms with a typed
+        token). ``payload`` is a serialize_file backup; parse_file migrates
+        + validates it — structural corruption raises ValueError (the caller
+        turns that into an error), individual bad rows are skipped into
+        parse_issues (reported, same tolerance as a normal load).
+
+        Restoring IS the recovery path, so a degraded freeze is lifted
+        before the write; the validated backup replaces the on-disk file.
+        Live views rebuild through the same reconciliation a group edit
+        uses (persistent per-id entity maps)."""
+        engine_file = parse_file(payload)
+        self._file = engine_file
+        self._store.reset_freeze()
+        await self._store.async_save(engine_file)
+        self._rebuild_entities()
+        self._resubscribe()
+        self._refresh_entities()
+        _LOGGER.info(
+            "Engine state restored for entry %s: %d groups, %d thresholds, "
+            "%d entity_groups, %d records (parse_issues=%d)",
+            self._entry.entry_id, len(engine_file.groups),
+            len(engine_file.thresholds), len(engine_file.entity_groups),
+            len(engine_file.records), len(engine_file.parse_issues),
+        )
+        return {
+            "groups": len(engine_file.groups),
+            "thresholds": len(engine_file.thresholds),
+            "entity_groups": len(engine_file.entity_groups),
+            "records": len(engine_file.records),
+            "parse_issues": engine_file.parse_issues,
+        }
 
     async def async_flush(self) -> None:
         """Persist the current file NOW (M4 lesson: flush before dropping
