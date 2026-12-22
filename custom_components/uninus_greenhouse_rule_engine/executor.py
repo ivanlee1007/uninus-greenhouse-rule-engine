@@ -580,6 +580,41 @@ def cutoff_call_for(action):
 # same view. Pure dict helpers over one runtime row; the shell owns I/O.
 # --------------------------------------------------------------------------
 
+def group_step_outcome(index, kind, gname, member_results) -> dict:
+    """Aggregate per-member results into ONE step outcome (decision ★3).
+
+    ``member_results``: the per-member ``step_result`` dicts (each carries
+    ``target``, plus ``feedback`` when a verdict was awaited). Status:
+    ``executed`` only when EVERY member executed; ``failed`` when any
+    member failed; ``skipped`` otherwise (decision ★6's empty-group skip
+    and ★1's aborted tail both land here). Detail carries the n/N summary
+    plus each failure's target and reason; the group feedback verdict is
+    ALL-members-confirmed (decision ★2) via :func:`feedback_aggregate`.
+    """
+    ok = sum(1 for m in member_results if m.get("status") == "executed")
+    failed = [m for m in member_results if m.get("status") == "failed"]
+    total = len(member_results)
+    if total and ok == total:
+        status = "executed"
+    elif failed:
+        status = "failed"
+    else:
+        status = "skipped"
+    detail = f"entity group '{gname}' {ok}/{total}"
+    if failed:
+        detail += "; " + "; ".join(
+            f"{m.get('target')}: {m.get('detail', '')}"
+            for m in failed)[:300]
+    outcome = {"index": index, "kind": kind, "status": status,
+               "detail": detail}
+    outcome["members"] = list(member_results)
+    agg = feedback_aggregate(
+        [m.get("feedback") or "" for m in member_results])
+    if agg:
+        outcome["feedback"] = agg
+    return outcome
+
+
 def run_marker_entries(row) -> dict:
     """{target: {"on_since": float, "on_kind": str}} view over one row.
 

@@ -42,7 +42,7 @@ from .executor import (
     demand_members,
     demand_step,
     expected_feedback_state,
-    feedback_aggregate,
+    group_step_outcome,
     rearm_demand_state,
     restart_disarm_state,
     run_marker_clear,
@@ -264,26 +264,7 @@ class EntryExecutor:
                         member, expected, verdict)
             if status == "failed" and on_failure == "stop":
                 aborted = True
-        ok = sum(1 for m in member_results if m["status"] == "executed")
-        failed = [m for m in member_results if m["status"] == "failed"]
-        if ok == len(members):
-            status = "executed"
-        elif failed:
-            status = "failed"
-        else:
-            status = "skipped"
-        detail = f"entity group '{gname}' {ok}/{len(members)}"
-        if failed:
-            detail += "; " + "; ".join(
-                f"{m['target']}: {m['detail']}" for m in failed)[:300]
-        outcome = {"index": index, "kind": kind, "status": status,
-                   "detail": detail}
-        outcome["members"] = member_results
-        agg = feedback_aggregate(
-            [m.get("feedback") or "" for m in member_results])
-        if agg:
-            outcome["feedback"] = agg
-        return outcome
+        return group_step_outcome(index, kind, gname, member_results)
 
     async def _await_feedback(self, target: str, expected: str,
                               timeout: float | None = None) -> str:

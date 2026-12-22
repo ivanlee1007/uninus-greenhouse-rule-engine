@@ -826,5 +826,54 @@ class TestRunMarkers(unittest.TestCase):
         self.assertEqual(executor.run_marker_entries(row), {})
 
 
+class TestGroupStepOutcome(unittest.TestCase):
+    """Decision ★1／★3／★6 aggregation semantics — extracted pure so the
+    group verdict never depends on a field-injectable failure."""
+
+    def _m(self, target, status, detail="", feedback=None):
+        r = executor.step_result(0, "cover_close", status, detail)
+        r["target"] = target
+        if feedback:
+            r["feedback"] = feedback
+        return r
+
+    def test_all_executed_confirmed(self):
+        members = [self._m("cover.a", "executed", feedback="confirmed"),
+                   self._m("cover.b", "executed", feedback="confirmed")]
+        out = executor.group_step_outcome(0, "cover_close", "群組", members)
+        self.assertEqual(out["status"], "executed")
+        self.assertEqual(out["detail"], "entity group '群組' 2/2")
+        self.assertEqual(out["feedback"], "confirmed")
+        self.assertEqual(len(out["members"]), 2)
+
+    def test_any_failed_makes_group_failed_with_detail(self):
+        members = [self._m("cover.a", "executed"),
+                   self._m("cover.b", "failed", "boom"),
+                   self._m("cover.c", "skipped", "sequence aborted")]
+        out = executor.group_step_outcome(1, "cover_close", "g", members)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("1/3", out["detail"])
+        self.assertIn("cover.b: boom", out["detail"])
+        self.assertEqual(out["index"], 1)
+        self.assertNotIn("feedback", out)
+
+    def test_unconfirmed_member_verdict_unconfirmed(self):
+        members = [self._m("cover.a", "executed", feedback="confirmed"),
+                   self._m("cover.b", "executed", feedback="unconfirmed")]
+        out = executor.group_step_outcome(0, "cover_close", "g", members)
+        self.assertEqual(out["status"], "executed")      # calls succeeded
+        self.assertEqual(out["feedback"], "unconfirmed")  # ★2: all must confirm
+
+    def test_all_skipped_without_failure(self):
+        members = [self._m("cover.a", "skipped", "sequence aborted")]
+        out = executor.group_step_outcome(0, "cover_close", "g", members)
+        self.assertEqual(out["status"], "skipped")
+
+    def test_empty_members_skipped(self):
+        out = executor.group_step_outcome(0, "cover_close", "g", [])
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["detail"], "entity group 'g' 0/0")
+
+
 if __name__ == "__main__":
     unittest.main()
