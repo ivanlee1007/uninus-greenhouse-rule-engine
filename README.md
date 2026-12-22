@@ -93,6 +93,9 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 選項：`backup_enabled`／`backup_interval_minutes`／`backup_keep`／`backup_dir`。
 
+**v0.6.1 — 重新發布（功能代碼同 v0.6.0）**：v0.6.0 首次發布時 tag 誤指舊 commit，
+Marketplace 快取了錯誤內容且「已安裝同版本」會跳過下載——v0.6.1 強制重新下載正確代碼。
+
 **備份檔管理（v0.6.0）**：`backup_list` WS（本 entry 備份檔列表——最新優先、
 只列 `engine-<entry_id>-<stamp>.json`）、`backup_download` WS（下載單檔——檔名
 必須精確符合 pattern，拒絕任何遍歷；>10 MB 拒絕）、`backup_now` WS
