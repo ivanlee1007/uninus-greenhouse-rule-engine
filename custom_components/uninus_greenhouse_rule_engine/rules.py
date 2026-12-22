@@ -210,6 +210,35 @@ def serialize_entity_group(eg) -> dict:
     return {"id": eg.id, "name": eg.name, "members": list(eg.members)}
 
 
+def merge_entity_groups(existing, incoming) -> dict:
+    """Merge export-section rows over stored rows, by id (decision ★7).
+
+    ``existing`` is the storage dict (group_id → row); ``incoming`` is a
+    list of serialized rows (export shape) or a dict of rows. Stored
+    rows that fail validation are dropped leniently; an INVALID incoming
+    row raises — imports validate the whole envelope BEFORE the caller
+    mutates anything. Incoming wins on id collision."""
+    out: dict = {}
+    for gid, row in (existing or {}).items():
+        if not isinstance(row, dict):
+            continue
+        row = dict(row)
+        row.setdefault("id", str(gid))
+        try:
+            eg = validate_entity_group(row)
+        except ValueError:
+            continue
+        out[eg.id] = serialize_entity_group(eg)
+    raw_rows = (
+        list(incoming.values()) if isinstance(incoming, dict)
+        else list(incoming or [])
+    )
+    for raw in raw_rows:
+        eg = validate_entity_group(raw)  # invalid incoming raises
+        out[eg.id] = serialize_entity_group(eg)
+    return out
+
+
 # --------------------------------------------------------------------------
 # Validation
 # --------------------------------------------------------------------------

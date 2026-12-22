@@ -649,5 +649,43 @@ class TestActionGroup(unittest.TestCase):
         self.assertIs(rules.validate_action(a), a)
 
 
+class TestMergeEntityGroups(unittest.TestCase):
+    """Decision ★7: exports always carry the FULL entity_groups section;
+    imports merge by id (incoming wins) and validate every incoming row
+    BEFORE the caller mutates anything."""
+
+    def test_merge_by_id_incoming_wins(self):
+        existing = {
+            "g1": {"id": "g1", "name": "old", "members": ["cover.a"]},
+            "g2": {"id": "g2", "name": "keep", "members": ["switch.b"]},
+        }
+        out = rules.merge_entity_groups(existing, [
+            {"id": "g1", "name": "new", "members": ["cover.z"]}])
+        self.assertEqual(out["g1"], {"id": "g1", "name": "new",
+                                     "members": ["cover.z"]})
+        self.assertEqual(out["g2"]["name"], "keep")
+
+    def test_incoming_dict_form(self):
+        out = rules.merge_entity_groups(
+            {}, {"g9": {"id": "g9", "name": "x", "members": []}})
+        self.assertEqual(out["g9"]["id"], "g9")
+
+    def test_invalid_incoming_raises(self):
+        with self.assertRaises(ValueError):
+            rules.merge_entity_groups({}, [{"id": "g1", "name": "",
+                                            "members": []}])
+
+    def test_junk_existing_dropped(self):
+        out = rules.merge_entity_groups({"bad": "junk", "g1": "also-junk"},
+                                        [])
+        self.assertEqual(out, {})
+
+    def test_existing_row_without_id_gets_gid(self):
+        out = rules.merge_entity_groups(
+            {"g5": {"name": "x", "members": ["switch.a"]}}, [])
+        self.assertEqual(out["g5"], {"id": "g5", "name": "x",
+                                     "members": ["switch.a"]})
+
+
 if __name__ == "__main__":
     unittest.main()

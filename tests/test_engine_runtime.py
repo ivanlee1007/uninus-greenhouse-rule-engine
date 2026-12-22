@@ -543,5 +543,75 @@ class TestStructuralFaults(unittest.TestCase):
         self.assertEqual(faults, ["sensor sensor.deep not found"])
 
 
+class TestEntityGroupReferences(unittest.TestCase):
+    """Decision ★2 sibling + save-time reference gate (pure helpers):
+    the delete guard lists every referencing rule, and the save path
+    refuses groups whose actions point at entity groups that do not
+    exist."""
+
+    GROUP_ACTION = [{"kind": "cover_close", "group": "eg1"}]
+
+    def test_references_listed_with_names(self):
+        rule = mk_rule(actions=self.GROUP_ACTION, id="r1", name="規則一")
+        grp = mk_group([rule], gid="gx", name="群組X")
+        refs = engine_runtime.entity_group_references([grp], "eg1")
+        self.assertEqual(refs, [("群組X", "規則一")])
+
+    def test_no_references_empty(self):
+        rule = mk_rule(actions=CONTROL_ACTIONS, id="r1", name="r")
+        grp = mk_group([rule], gid="gx", name="G")
+        self.assertEqual(
+            engine_runtime.entity_group_references([grp], "eg1"), [])
+
+    def test_references_accepts_groupstate_like(self):
+        # The delete guard iterates storage GroupState objects.
+        rule = mk_rule(actions=self.GROUP_ACTION, id="r1", name="規則一")
+        gs = GroupState(group_id="gx", name="群組X", rules=[rule])
+        refs = engine_runtime.entity_group_references([gs], "eg1")
+        self.assertEqual(refs, [("群組X", "規則一")])
+
+    def test_check_refs_passes_when_resolved(self):
+        rule = mk_rule(actions=self.GROUP_ACTION, id="r1")
+        grp = mk_group([rule], gid="gx")
+        engine_runtime.check_entity_group_refs(grp, {"eg1": {"id": "eg1"}})
+
+    def test_check_refs_raises_listing_offenders(self):
+        rule = mk_rule(actions=self.GROUP_ACTION, id="r1", name="規則一")
+        grp = mk_group([rule], gid="gx", name="群組X")
+        with self.assertRaises(engine_runtime.UnknownEntityGroupError):
+            engine_runtime.check_entity_group_refs(grp, {})
+        # None skips the gate (defensive; save paths pass the file map).
+        engine_runtime.check_entity_group_refs(grp, None)
+
+    def test_unknown_error_is_value_error(self):
+        self.assertTrue(issubclass(
+            engine_runtime.UnknownEntityGroupError, ValueError))
+
+
+class TestStructuralFaultsEntityGroups(unittest.TestCase):
+    def test_missing_group_reference_faults(self):
+        rule = mk_rule(actions=[{"kind": "cover_close", "group": "gone"}],
+                       id="r1")
+        grp = mk_group([rule])
+        faults = engine_runtime.structural_faults(
+            grp, [], {"sensor.x"}, {"other": {"id": "other"}})
+        self.assertIn("entity group gone missing", faults)
+
+    def test_present_group_reference_no_fault(self):
+        rule = mk_rule(actions=[{"kind": "cover_close", "group": "eg1"}],
+                       id="r1")
+        grp = mk_group([rule])
+        faults = engine_runtime.structural_faults(
+            grp, [], {"sensor.x"}, {"eg1": {"id": "eg1"}})
+        self.assertNotIn("entity group eg1 missing", faults)
+
+    def test_legacy_three_arg_call_unchanged(self):
+        rule = mk_rule(actions=[{"kind": "cover_close", "group": "gone"}],
+                       id="r1")
+        grp = mk_group([rule])
+        faults = engine_runtime.structural_faults(grp, [], {"sensor.x"})
+        self.assertNotIn("entity group gone missing", faults)
+
+
 if __name__ == "__main__":
     unittest.main()

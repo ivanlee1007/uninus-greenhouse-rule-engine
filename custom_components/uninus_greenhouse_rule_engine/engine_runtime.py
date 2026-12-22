@@ -328,14 +328,59 @@ def _node_refs(node, sensors: set, entities: set, thresholds: set) -> None:
             thresholds.add(target.threshold_id)
 
 
-def structural_faults(group, thresholds, known_entities) -> list:
+class UnknownEntityGroupError(ValueError):
+    """A rule action references an entity group that does not exist
+    (save-time gate — decision ★7 sibling; atomic save contract)."""
+
+
+def entity_group_references(groups, gid) -> list:
+    """[(group_name, rule_name)] for every rule action referencing entity
+    group ``gid`` — the delete guard's input (decision ★2: a referenced
+    group is refused deletion). Duck-typed over RuleGroup / GroupState /
+    raw probes; actions without ``group`` never match."""
+    refs = []
+    for gs in groups or []:
+        gname = str(getattr(gs, "name", "") or "")
+        for rule in getattr(gs, "rules", None) or []:
+            for action in getattr(rule, "actions", None) or []:
+                if getattr(action, "group", "") == gid:
+                    refs.append(
+                        (gname, str(getattr(rule, "name", "") or "")))
+    return refs
+
+
+def check_entity_group_refs(group, entity_groups) -> None:
+    """Save-path gate: every ``action.group`` must resolve in
+    ``entity_groups`` (the storage dict). Raises listing ALL offenders —
+    one bad reference rejects the whole save (atomic contract).
+    ``entity_groups=None`` skips the gate (defensive; the runtime save
+    paths always pass the file's mapping)."""
+    if entity_groups is None:
+        return
+    missing = set()
+    for rule in group.rules:
+        for action in rule.actions:
+            gid = getattr(action, "group", "")
+            if gid and gid not in entity_groups:
+                missing.add((gid, str(rule.id), str(rule.name)))
+    if missing:
+        detail = "; ".join(
+            f"rule {rid!r} ({rname}): entity group {gid!r} not found"
+            for gid, rid, rname in sorted(missing))
+        raise UnknownEntityGroupError(
+            f"unknown entity group reference: {detail}")
+
+
+def structural_faults(group, thresholds, known_entities,
+                      entity_groups=None) -> list:
     """Dangling references in one group — the fault binary_sensor's input.
 
     A fault is anything that would silently never match: a condition sensor
     that does not exist, an entity target that does not exist, a threshold
-    reference with no such threshold, or an adopted threshold whose backing
-    entity is gone. Deterministic (deduplicated, sorted).
-    """
+    reference with no such threshold, an adopted threshold whose backing
+    entity is gone, or an action whose entity group reference no longer
+    resolves (``entity_groups`` given). Deterministic (deduplicated,
+    sorted)."""
     sensors: set = set()
     entities: set = set()
     threshold_ids: set = set()
@@ -355,6 +400,12 @@ def structural_faults(group, thresholds, known_entities) -> list:
             faults.add(f"threshold {tid} missing")
         elif item.entity_id and item.entity_id not in known_entities:
             faults.add(f"threshold {tid} entity {item.entity_id} missing")
+    if entity_groups is not None:
+        for rule in group.rules:
+            for action in rule.actions:
+                gid = getattr(action, "group", "")
+                if gid and gid not in entity_groups:
+                    faults.add(f"entity group {gid} missing")
     return sorted(faults)
 
 
