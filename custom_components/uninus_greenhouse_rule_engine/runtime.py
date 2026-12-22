@@ -73,7 +73,13 @@ from .engine_runtime import (
     structural_faults,
     suppressed_hits,
 )
-from .engine_store import EngineFile, EngineStore, GroupState, append_record
+from .engine_store import (
+    ENGINE_STORAGE_VERSION,
+    EngineFile,
+    EngineStore,
+    GroupState,
+    append_record,
+)
 from .executor import (
     demand_members,
     find_claim_conflicts,
@@ -262,9 +268,34 @@ class RuleRuntime:
         self._stop_tracking()
         self._executor.async_shutdown()
 
+    def storage_health(self) -> dict:
+        """Upgrade-safety status (v0.4.3) — the card banner + tooling view:
+        degraded flag, dropped rows, quarantine path, section counts."""
+        store = self._store
+        return {
+            "degraded": store.degraded,
+            "parse_issues": store.parse_issues,
+            "quarantine_path": store.quarantine_path,
+            "storage_version": ENGINE_STORAGE_VERSION,
+            "groups": len(self._file.groups),
+            "thresholds": len(self._file.thresholds),
+            "records": len(self._file.records),
+            "entity_groups": len(self._file.entity_groups),
+        }
+
+    def storage_reset(self) -> dict:
+        """Explicit operator reset of a degraded freeze (WS-gated with a
+        confirm token). Returns the post-reset health view."""
+        self._store.reset_freeze()
+        return self.storage_health()
+
     async def async_flush(self) -> None:
         """Persist the current file NOW (M4 lesson: flush before dropping
-        entry data so a reload never loses the tail of a debounce window)."""
+        entry data so a reload never loses the tail of a debounce window).
+
+        v0.4.3: the store refuses the write itself while degraded — the
+        flush here is unconditional, but the chokepoint guard protects the
+        on-disk file from an empty/partial in-memory state."""
         if self._save_unsub is not None:
             self._save_unsub()
             self._save_unsub = None

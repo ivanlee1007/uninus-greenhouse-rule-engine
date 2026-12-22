@@ -5,8 +5,10 @@ auto_master / rules), thresholds, runtime bookkeeping and the record ring
 buffer. Group identity (name) lives in config subentries; everything
 toggleable lives here so switch writes never touch the entry registry.
 """
+import asyncio
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -116,15 +118,22 @@ class TestParseFile(unittest.TestCase):
         self.assertTrue(gs.auto_master)
         self.assertEqual(gs.rules, [])
 
-    def test_bad_rule_raises(self):
+    def test_bad_rule_skipped_with_issue(self):
+        """v0.4.3: one invalid rule is skipped + reported — it must never
+        take the whole file down (the old raise-everything behavior was the
+        2026-12-22 farm-loss mechanism)."""
         data = mk_file_dict(groups={"g1": {"rules": [{"name": ""}]}})
-        with self.assertRaises(ValueError):
-            parse_file(data)
+        ef = parse_file(data)
+        self.assertIn("g1", ef.groups)
+        self.assertEqual(ef.groups["g1"].rules, [])
+        self.assertEqual(len(ef.parse_issues), 1)
 
-    def test_bad_threshold_raises(self):
+    def test_bad_threshold_skipped_with_issue(self):
+        """v0.4.3: invalid thresholds are skipped + reported, never fatal."""
         data = mk_file_dict(thresholds=[{"name": ""}])
-        with self.assertRaises(ValueError):
-            parse_file(data)
+        ef = parse_file(data)
+        self.assertEqual(ef.thresholds, [])
+        self.assertEqual(len(ef.parse_issues), 1)
 
     def test_groups_not_a_dict_raises(self):
         with self.assertRaises(ValueError):
@@ -389,3 +398,182 @@ class TestRecordAggregation(unittest.TestCase):
         parsed = _parse_records([dict(r) for r in recs])
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["repeat_count"], 2)
+
+
+class TestStorageMigration(unittest.TestCase):
+    """v0.4.3 upgrade-safety chain: versioned migrations, lenient row
+    parsing, quarantine + write freeze (the 2026-12-22 farm-loss fix)."""
+
+    VALID_RULE = {
+        "id": "r1", "name": "R", "enabled": True, "trigger": "level",
+        "cooldown": 0, "duration_seconds": 0,
+        "conditions": {"logic": "all", "children": [
+            {"kind": "state", "sensor": "sensor.x", "op": "eq", "value": "v"}]},
+        "actions": [{"kind": "device_turn_on", "target": "switch.a",
+                     "on_failure": "stop"}],
+    }
+
+    def _file(self, version=1, **extra):
+        data = {
+            "version": version,
+            "groups": {"g1": {"name": "G", "enabled": True, "auto_master": True,
+                              "rules": [dict(self.VALID_RULE)]}},
+            "thresholds": [],
+            "runtime": {},
+            "records": [{"ts": 1.0, "group_id": "g1", "rule_id": "r1"}],
+            "m8": {"imported": {}, "dismissed": []},
+        }
+        data.update(extra)
+        return data
+
+    def test_v1_file_migrates_and_survives(self):
+        ef = parse_file(self._file(1))
+        self.assertEqual(ef.version, ENGINE_STORAGE_VERSION)
+        self.assertEqual(len(ef.groups), 1)
+        self.assertEqual(len(ef.groups["g1"].rules), 1)
+        self.assertEqual(len(ef.records), 1)
+        self.assertEqual(ef.parse_issues, [])
+
+    def test_v2_file_migrates(self):
+        ef = parse_file(self._file(2, demands={}))
+        self.assertEqual(ef.parse_issues, [])
+        self.assertEqual(len(ef.groups["g1"].rules), 1)
+
+    def test_newer_version_refused(self):
+        with self.assertRaises(ValueError):
+            parse_file(self._file(ENGINE_STORAGE_VERSION + 1))
+
+    def test_unknown_old_version_refused(self):
+        with self.assertRaises(ValueError):
+            parse_file(self._file(0))
+
+    def test_bad_rule_skipped_file_survives(self):
+        data = self._file(ENGINE_STORAGE_VERSION)
+        data["groups"]["g1"]["rules"] = [
+            {"id": "bad", "name": ""},  # invalid → skipped + issue
+            dict(self.VALID_RULE),
+        ]
+        ef = parse_file(data)
+        self.assertEqual(len(ef.groups["g1"].rules), 1)
+        self.assertEqual(len(ef.parse_issues), 1)
+        self.assertIn("skipped", ef.parse_issues[0])
+
+    def test_bad_group_state_skipped(self):
+        data = self._file(ENGINE_STORAGE_VERSION)
+        data["groups"]["bad"] = "not-a-dict"
+        ef = parse_file(data)
+        self.assertIn("g1", ef.groups)
+        self.assertNotIn("bad", ef.groups)
+        self.assertEqual(len(ef.parse_issues), 1)
+
+    def test_bad_threshold_skipped(self):
+        data = self._file(ENGINE_STORAGE_VERSION)
+        data["thresholds"] = [{"id": "t1", "name": ""}]  # invalid → skipped
+        ef = parse_file(data)
+        self.assertEqual(len(ef.thresholds), 0)
+        self.assertEqual(len(ef.parse_issues), 1)
+
+    def test_structural_corruption_still_raises(self):
+        data = self._file(ENGINE_STORAGE_VERSION)
+        data["groups"] = "not-a-dict"
+        with self.assertRaises(ValueError):
+            parse_file(data)
+
+
+class TestStoreFreezeGuard(unittest.TestCase):
+    """v0.4.3: degraded loads quarantine the raw file and REFUSE saves —
+    the unconditional unload flush can never overwrite good on-disk data
+    with an empty/partial in-memory state again."""
+
+    def _make(self, tmpdir, load_result):
+        class FakeConfig:
+            def path(self, *parts):
+                p = os.path.join(tmpdir, *parts)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                return p
+
+        class FakeHass:
+            config = FakeConfig()
+
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        class FakeStore:
+            def __init__(self, hass, minor, key):
+                self.key = key
+                self.saved = []
+                self._data = load_result
+
+            async def async_load(self):
+                return self._data
+
+            async def async_save(self, data):
+                self.saved.append(data)
+
+            async def async_remove(self):
+                pass
+
+        original = engine_store.Store
+        engine_store.Store = FakeStore
+        try:
+            store = engine_store.EngineStore(FakeHass(), "eid1")
+        finally:
+            engine_store.Store = original
+        return store
+
+    def test_clean_load_allows_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = {"version": ENGINE_STORAGE_VERSION, "groups": {},
+                    "thresholds": [], "runtime": {}, "records": [],
+                    "m8": {"imported": {}, "dismissed": []},
+                    "demands": {}, "entity_groups": {}}
+            store = self._make(tmp, good)
+            ef = asyncio.run(store.async_load())
+            self.assertFalse(store.degraded)
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 1)
+
+    def test_hard_corruption_freezes_and_quarantines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp, {"version": 99, "groups": {}})
+            ef = asyncio.run(store.async_load())
+            self.assertTrue(store.degraded)
+            self.assertIsNotNone(store.quarantine_path)
+            self.assertTrue(os.path.exists(store.quarantine_path))
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 0)  # REFUSED
+
+    def test_dropped_rows_freeze_and_quarantines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = {"version": ENGINE_STORAGE_VERSION,
+                    "groups": {"g1": {"name": "G", "enabled": True,
+                                      "auto_master": True,
+                                      "rules": [{"id": "bad", "name": ""}]}},
+                    "thresholds": [], "runtime": {}, "records": [],
+                    "m8": {"imported": {}, "dismissed": []},
+                    "demands": {}, "entity_groups": {}}
+            store = self._make(tmp, data)
+            ef = asyncio.run(store.async_load())
+            self.assertTrue(store.degraded)  # dropped rows → freeze
+            self.assertEqual(len(store.parse_issues), 1)
+            self.assertIsNotNone(store.quarantine_path)
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 0)
+
+    def test_fresh_entry_not_degraded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp, None)
+            ef = asyncio.run(store.async_load())
+            self.assertFalse(store.degraded)
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 1)
+
+    def test_reset_freeze_lifts_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp, {"version": 99})
+            ef = asyncio.run(store.async_load())
+            self.assertTrue(store.degraded)
+            store.reset_freeze()
+            self.assertFalse(store.degraded)
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 1)

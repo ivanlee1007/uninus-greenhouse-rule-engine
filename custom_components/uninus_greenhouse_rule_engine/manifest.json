@@ -9,5 +9,5 @@
   "integration_type": "service",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/ivanlee1007/uninus-greenhouse-rule-engine/issues",
-  "version": "0.4.2"
+  "version": "0.4.3"
 }

@@ -49,3 +49,22 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 - Commit 英文；文件與 release notes 繁中。
 - 公開 repo：不含正式環境 IP、token、特定實體名稱。
+
+## 升級安全鏈（v0.4.3）
+
+儲存檔是規則／門檻值／紀錄的唯一來源。為杜絕「一次升級或一筆壞資料→全損」
+（2026-12-22 農場機事件），載入／儲存路徑現在有五層防護：
+
+1. **版本化遷移**：`migrate_file` 逐版爬升（v1→v2→v3 明確步驟）；比程式碼
+   新的版本（降級情境）或無遷移路徑者直接拒絕——永不解析成半態。
+2. **寬容解析**：單筆壞規則／壞門檻值／壞群組狀態跳過並記入 `parse_issues`
+   （警告日誌＋`storage_health` WS），不再拖死整檔；僅結構性坍塌致命。
+3. **隔離副本**：任何載入失敗或丟棄列，先將原始檔複製到
+   `.storage/…quarantine-<時間戳>.json`（best-effort）——搶救材料恆存在。
+4. **寫入凍結**：降級狀態下 `EngineStore.async_save` 一律拒寫（單一 chokepoint，
+   涵蓋節流儲存與卸載時無條件回寫）——空／半記憶體狀態永不覆蓋磁碟舊檔。
+5. **明確解凍**：`storage_reset` WS 指令（需 `confirm: "RESET-STORAGE"`）——
+   解凍後下次儲存即覆蓋舊檔；卡片端只顯示紅色橫幅警示，不放破壞性捷徑。
+
+診斷：`storage_health` WS 回傳 degraded／parse_issues／quarantine_path／各節
+計數；啟動時以 INFO 記錄儲存版本與計數。

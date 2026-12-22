@@ -463,3 +463,45 @@ async def ws_demand_rearm(hass: HomeAssistant, connection, msg) -> None:
         _send_error(connection, msg["id"], "not_found", "Unknown demand target")
         return
     connection.send_result(msg["id"], state)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/storage_health", vol.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_storage_health(hass: HomeAssistant, connection, msg) -> None:
+    """Upgrade-safety status (v0.4.3): degraded flag, dropped rows,
+    quarantine path and section counts — the card's storage banner source."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(msg["id"], runtime.storage_health())
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/storage_reset",
+        vol.Required("entry_id"): str,
+        vol.Required("confirm"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_storage_reset(hass: HomeAssistant, connection, msg) -> None:
+    """Lift a degraded-storage write freeze — DESTRUCTIVE: the next save
+    overwrites the on-disk file with the current (partial/empty) in-memory
+    state. Requires the exact confirm token; the quarantine copy (if any)
+    remains the recovery material."""
+    if msg.get("confirm") != "RESET-STORAGE":
+        _send_error(
+            connection, msg["id"], "confirm_required",
+            "confirm must be exactly RESET-STORAGE",
+        )
+        return
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(msg["id"], runtime.storage_reset())

@@ -43,6 +43,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one rule-engine config entry."""
     store = EngineStore(hass, entry.entry_id)
     engine_file = await store.async_load()
+    if not store.degraded:
+        _LOGGER.info(
+            "Engine storage v%d for entry %s: %d groups, %d thresholds, "
+            "%d records, %d entity groups",
+            engine_file.version, entry.entry_id, len(engine_file.groups),
+            len(engine_file.thresholds), len(engine_file.records),
+            len(engine_file.entity_groups),
+        )
 
     # Publish the runtime shell before the platforms forward: their setup
     # functions read ``hass.data[DOMAIN][entry_id]["engine_runtime"]``.
@@ -112,6 +120,8 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_engine_import,
         engine_ws.ws_demands_list,
         engine_ws.ws_demand_rearm,
+        engine_ws.ws_storage_health,
+        engine_ws.ws_storage_reset,
     ):
         websocket_api.async_register_command(hass, command)
 

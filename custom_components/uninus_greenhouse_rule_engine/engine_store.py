@@ -32,6 +32,7 @@ Corrupt files degrade to empty state — never block setup (M8 precedent).
 """
 from __future__ import annotations
 import json
+import time
 
 import logging
 from dataclasses import dataclass, field
@@ -124,6 +125,11 @@ class EngineFile:
     # {id, name, members: [entity_id...]}. Config (user-defined), but
     # parsed leniently like the other sections so v1/v2 files load.
     entity_groups: dict = field(default_factory=dict)
+    # v0.4.3: rows the parser SKIPPED while loading (bad rule/threshold
+    # rows, malformed group states). Non-empty → the store treats the load
+    # as degraded: quarantine the raw file + freeze writes, because
+    # writing this partial file back would destroy the skipped rows.
+    parse_issues: list = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -193,7 +199,10 @@ def _normalize_runtime_row(raw: Any) -> dict | None:
     return row
 
 
-def _parse_groups(raw: Any) -> dict[str, GroupState]:
+def _parse_groups(raw: Any, issues: list | None = None) -> dict[str, GroupState]:
+    """Lenient per group/rule: a malformed group state or an invalid rule
+    row is SKIPPED + reported in ``issues`` — never fatal for the file
+    (v0.4.3). Only a non-object ``groups`` section itself stays fatal."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -201,27 +210,42 @@ def _parse_groups(raw: Any) -> dict[str, GroupState]:
     groups: dict[str, GroupState] = {}
     for gid, graw in raw.items():
         if not isinstance(graw, dict):
-            raise ValueError(f"group {gid} state must be an object")
-        if "rules" not in graw:
-            rules_raw: Any = []
-        else:
-            rules_raw = graw["rules"]
-            if not isinstance(rules_raw, list):
-                raise ValueError(f"group {gid} rules must be a list")
+            _issue(issues, f"group {gid}: state is not an object — group skipped")
+            continue
+        rules_raw: Any = graw.get("rules")
+        if rules_raw is None:
+            rules_raw = []
+        if not isinstance(rules_raw, list):
+            _issue(issues, f"group {gid}: rules is not a list — group skipped")
+            continue
+        rules = []
+        for idx, rraw in enumerate(rules_raw):
+            try:
+                rules.append(validate_rule(rraw))
+            except Exception as err:  # one bad rule must not kill the file
+                _issue(issues, f"group {gid} rule #{idx + 1}: {err} — rule skipped")
         groups[str(gid)] = GroupState(
             group_id=str(gid),
             name=str(graw.get("name") or ""),
             enabled=bool(graw.get("enabled", True)),
             auto_master=bool(graw.get("auto_master", True)),
-            rules=[validate_rule(r) for r in rules_raw],
+            rules=rules,
         )
     return groups
 
 
-def _parse_thresholds(raw: Any) -> list[ThresholdItem]:
+def _parse_thresholds(raw: Any, issues: list | None = None) -> list[ThresholdItem]:
+    """Lenient per row (v0.4.3): invalid thresholds are skipped + reported,
+    never fatal for the file."""
     if not isinstance(raw, list):
         return []
-    return [validate_threshold(t) for t in raw]
+    out: list[ThresholdItem] = []
+    for idx, t in enumerate(raw):
+        try:
+            out.append(validate_threshold(t))
+        except Exception as err:
+            _issue(issues, f"threshold #{idx + 1}: {err} — skipped")
+    return out
 
 
 def _parse_runtime(raw: Any) -> dict[str, dict]:
@@ -312,23 +336,78 @@ def _parse_m8(raw: Any) -> dict:
     return {"imported": imported, "dismissed": [str(d) for d in dismissed]}
 
 
-def parse_file(data: Any) -> EngineFile:
-    """Parse + validate the storage file; raises ValueError on malformed
-    structural content (the store degrades to empty on any ValueError)."""
+# --------------------------------------------------------------------------
+# Versioned migrations (v0.4.3) — the upgrade-safety contract
+# --------------------------------------------------------------------------
+# Every structural change since M1 is an additive section, so each step only
+# fills the default; the FRAMEWORK exists so future changes get an explicit,
+# tested step instead of relying on lenient parsing. Files newer than the
+# code (downgrade scenario) and unknown old versions are refused — they must
+# never be parsed into a partial state.
+
+def _migrate_1_to_2(data: dict) -> dict:
+    """v1 → v2 (M2-E): shared-demand aggregates section added."""
+    data.setdefault("demands", {})
+    data["version"] = 2
+    return data
+
+
+def _migrate_2_to_3(data: dict) -> dict:
+    """v2 → v3 (v0.4.0): named entity-groups section added."""
+    data.setdefault("entity_groups", {})
+    data["version"] = 3
+    return data
+
+
+STORAGE_MIGRATIONS: dict = {1: _migrate_1_to_2, 2: _migrate_2_to_3}
+
+
+def migrate_file(data: Any) -> dict:
+    """Bring a storage file up to ENGINE_STORAGE_VERSION, one step at a
+    time. Raises ValueError on unknown/newer versions or a missing path."""
     if not isinstance(data, dict):
         raise ValueError("engine file must be an object")
-    version = data.get("version", ENGINE_STORAGE_VERSION)
+    version = data.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
-        version = ENGINE_STORAGE_VERSION
+        version = 1  # missing/garbage version → oldest known format
+    if version > ENGINE_STORAGE_VERSION:
+        raise ValueError(
+            f"storage version {version} is newer than this code "
+            f"({ENGINE_STORAGE_VERSION}) — refusing to parse (downgrade?)"
+        )
+    while version < ENGINE_STORAGE_VERSION:
+        step = STORAGE_MIGRATIONS.get(version)
+        if step is None:
+            raise ValueError(f"no migration path from storage version {version}")
+        data = step(dict(data))
+        version = int(data.get("version", version + 1))
+    return data
+
+
+def _issue(issues, text: str) -> None:
+    if issues is not None:
+        issues.append(text)
+
+
+def parse_file(data: Any) -> EngineFile:
+    """Migrate + parse + validate the storage file.
+
+    Structural corruption raises ValueError (the store then quarantines the
+    raw file and freezes writes). Individual bad rows are SKIPPED and
+    reported in ``parse_issues`` instead — one corrupt rule must never take
+    the whole file down (the 2026-12-22 farm-loss mechanism)."""
+    data = migrate_file(data)
+    issues: list = []
     return EngineFile(
-        version=version,
-        groups=_parse_groups(data.get("groups")),
-        thresholds=_parse_thresholds(data.get("thresholds")),
+        version=ENGINE_STORAGE_VERSION,
+        groups=_parse_groups(data.get("groups"), issues),
+        thresholds=_parse_thresholds(data.get("thresholds"), issues),
         runtime=_parse_runtime(data.get("runtime")),
         records=_parse_records(data.get("records")),
         m8=_parse_m8(data.get("m8")),
         demands=_parse_demands(data.get("demands")),
         entity_groups=_parse_entity_groups(data.get("entity_groups")),
+        parse_issues=issues,
     )
 
 
@@ -404,39 +483,130 @@ def append_record(records: list, record: dict,
 # HA storage wrapper
 # --------------------------------------------------------------------------
 
+def _write_text(path: str, text: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 class EngineStore:
-    """Per-entry engine file: load / atomic full-file save."""
+    """Per-entry engine file: load / atomic full-file save.
+
+    Upgrade-safety chain (v0.4.3): a load that fails hard or drops rows
+    marks the store DEGRADED — the raw file is quarantined for recovery and
+    EVERY save is refused (single chokepoint: all five trigger paths —
+    debounced saves and the unconditional unload flush — go through
+    ``async_save``). Without the freeze, a degraded load followed by any
+    reload would overwrite good on-disk data with the empty in-memory
+    state (the 2026-12-22 farm-loss mechanism). The freeze lifts only via
+    ``reset_freeze`` — an explicit operator action."""
 
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+        self._hass = hass
         self._entry_id = entry_id
         self._store = Store(
             hass, ENGINE_STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}{entry_id}"
         )
+        self._degraded = False
+        self._parse_issues: list = []
+        self._quarantine_path: str | None = None
+
+    @property
+    def degraded(self) -> bool:
+        return self._degraded
+
+    @property
+    def parse_issues(self) -> list:
+        return list(self._parse_issues)
+
+    @property
+    def quarantine_path(self) -> str | None:
+        return self._quarantine_path
 
     async def async_load(self) -> EngineFile:
-        """Return the parsed file; corrupt/missing → empty (never raises)."""
+        """Return the parsed file; corrupt/missing → empty (never raises).
+
+        On a hard parse failure or any dropped row the store goes DEGRADED:
+        the raw bytes are quarantined and saves are frozen."""
+        self._degraded = False
+        self._parse_issues = []
+        self._quarantine_path = None
         try:
             data = await self._store.async_load()
         except Exception:
-            _LOGGER.warning(
-                "Could not load engine file for entry %s",
+            _LOGGER.error(
+                "Could not load engine file for entry %s — writes frozen",
                 self._entry_id, exc_info=True,
             )
+            self._degraded = True
             return EngineFile()
         if data is None:
-            return EngineFile()
+            return EngineFile()  # fresh entry — nothing to protect
         try:
-            return parse_file(data)
-        except ValueError:
-            _LOGGER.warning(
-                "Engine file for entry %s corrupted; starting empty",
-                self._entry_id,
+            engine_file = parse_file(data)
+        except ValueError as err:
+            self._quarantine_path = await self._quarantine(data)
+            _LOGGER.error(
+                "Engine file for entry %s cannot be parsed (%s) — writes "
+                "frozen; raw file quarantined at %s",
+                self._entry_id, err, self._quarantine_path,
             )
+            self._degraded = True
             return EngineFile()
+        if engine_file.parse_issues:
+            self._parse_issues = list(engine_file.parse_issues)
+            self._quarantine_path = await self._quarantine(data)
+            for issue in engine_file.parse_issues:
+                _LOGGER.warning("Engine file entry %s: %s", self._entry_id, issue)
+            _LOGGER.error(
+                "Engine file for entry %s loaded with %d dropped row(s) — "
+                "writes frozen to protect the on-disk data; raw file "
+                "quarantined at %s",
+                self._entry_id, len(engine_file.parse_issues),
+                self._quarantine_path,
+            )
+            self._degraded = True
+        return engine_file
 
     async def async_save(self, engine_file: EngineFile) -> None:
-        """Atomic full-file replacement."""
+        """Atomic full-file replacement — REFUSED while degraded.
+
+        After a failed/partial load the in-memory file is not the whole
+        truth; writing it back would destroy the skipped on-disk rows."""
+        if self._degraded:
+            _LOGGER.error(
+                "Refusing to save engine file for entry %s — storage "
+                "degraded, writes frozen (see storage_health)",
+                self._entry_id,
+            )
+            return
         await self._store.async_save(serialize_file(engine_file))
+
+    def reset_freeze(self) -> None:
+        """Lift a degraded freeze (explicit operator action, WS-gated).
+
+        The NEXT save then overwrites the on-disk file with the current
+        in-memory state — irreversible for whatever the parse dropped; the
+        quarantine copy (if any) remains the recovery material."""
+        self._degraded = False
+        self._parse_issues = []
+
+    async def _quarantine(self, raw: Any) -> str | None:
+        """Best-effort copy of the raw (unparsed) file for recovery."""
+        try:
+            name = (
+                f"{STORAGE_KEY_PREFIX}{self._entry_id}"
+                f".quarantine-{int(time.time())}.json"
+            )
+            path = self._hass.config.path(".storage", name)
+            text = json.dumps(raw, ensure_ascii=False)
+            await self._hass.async_add_executor_job(_write_text, path, text)
+            return path
+        except Exception:
+            _LOGGER.warning(
+                "Could not quarantine engine file for entry %s",
+                self._entry_id, exc_info=True,
+            )
+            return None
 
     async def async_remove(self) -> None:
         """Delete the storage file (entry removal — zero-residue cleanup).
