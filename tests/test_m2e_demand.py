@@ -218,7 +218,9 @@ class TestDemandLifecycle(unittest.TestCase):
 
 class TestDemandStore(unittest.TestCase):
     def test_version_bumped_for_demands_section(self):
-        self.assertEqual(ENGINE_STORAGE_VERSION, 2)
+        # v2 added ``demands``; v3 added ``entity_groups`` — the constant
+        # tracks the CURRENT storage version, lenient parsing covers older.
+        self.assertEqual(ENGINE_STORAGE_VERSION, 3)
 
     def test_demands_round_trip(self):
         ef = EngineFile(

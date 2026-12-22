@@ -233,9 +233,45 @@ class TestConstants(unittest.TestCase):
                          "uninus_greenhouse_rule_engine_store_")
 
     def test_version(self):
-        # v2: the ``demands`` section (M2-E shared-demand aggregates) was
-        # added; v1 files parse leniently (missing section → empty dict).
-        self.assertEqual(ENGINE_STORAGE_VERSION, 2)
+        # v2: the ``demands`` section (M2-E shared-demand aggregates);
+        # v3: the ``entity_groups`` section (named action-side member
+        # lists). v1/v2 files parse leniently (missing section → {}).
+        self.assertEqual(ENGINE_STORAGE_VERSION, 3)
+
+
+class TestEntityGroups(unittest.TestCase):
+    def test_round_trip_v3(self):
+        ef = EngineFile(entity_groups={
+            "g1": {"id": "g1", "name": "全部上捲揚",
+                   "members": ["cover.a", "cover.b"]}})
+        data = serialize_file(ef)
+        self.assertEqual(data["version"], ENGINE_STORAGE_VERSION)
+        back = parse_file(data)
+        self.assertEqual(back.entity_groups, ef.entity_groups)
+
+    def test_lenient_v2_file_without_section(self):
+        ef = parse_file({"version": 2, "groups": {}})
+        self.assertEqual(ef.entity_groups, {})
+
+    def test_missing_section_defaults_empty(self):
+        ef = parse_file(mk_file_dict())
+        self.assertEqual(ef.entity_groups, {})
+
+    def test_garbage_rows_and_members_dropped(self):
+        ef = parse_file({"entity_groups": {
+            "g1": "junk",
+            "g2": {"name": "x", "members": ["sensor.a", 7, None]},
+            "g3": 42,
+        }})
+        self.assertEqual(set(ef.entity_groups), {"g2"})
+        self.assertEqual(ef.entity_groups["g2"]["members"], ["sensor.a"])
+
+    def test_serialize_is_plain_json(self):
+        import json
+        ef = EngineFile(entity_groups={
+            "g1": {"id": "g1", "name": "群組", "members": ["switch.a"]}})
+        blob = json.dumps(serialize_file(ef))
+        self.assertIsInstance(json.loads(blob)["entity_groups"]["g1"]["members"], list)
 
 
 if __name__ == "__main__":

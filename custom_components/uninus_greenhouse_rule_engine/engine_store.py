@@ -68,7 +68,7 @@ except ImportError:  # flat import — unit tests exercise the pure functions
 
 _LOGGER = logging.getLogger(__name__)
 
-ENGINE_STORAGE_VERSION = 2
+ENGINE_STORAGE_VERSION = 3
 STORAGE_KEY_PREFIX = f"{DOMAIN}_store_"
 # Ring-buffer cap for hit records (the card's 紀錄 tab). Firing is
 # episode/cooldown-gated, so growth is slow; 200 records ≈ 60 KB.
@@ -106,6 +106,10 @@ class EngineFile:
     # M2-E: shared-demand aggregates — target entity → {demand_on, armed,
     # members, suppressed_reported}. Leniently parsed like runtime rows.
     demands: dict = field(default_factory=dict)
+    # v3: named entity groups for actuation actions — group_id →
+    # {id, name, members: [entity_id...]}. Config (user-defined), but
+    # parsed leniently like the other sections so v1/v2 files load.
+    entity_groups: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -230,6 +234,29 @@ def _parse_demands(raw: Any) -> dict[str, dict]:
     return out
 
 
+def _parse_entity_groups(raw: Any) -> dict:
+    """Lenient: missing/invalid section -> {} (v1/v2 files carry none).
+
+    Entity groups are user config, but a junk row must never brick the
+    whole storage file — rows that are not objects are dropped, non-str
+    members are filtered, per-row coercion mirrors :func:`_parse_demands`.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for gid, row in raw.items():
+        if not isinstance(row, dict):
+            continue
+        members = [str(m) for m in (row.get("members") or [])
+                   if isinstance(m, str)]
+        out[str(gid)] = {
+            "id": str(gid),
+            "name": str(row.get("name") or ""),
+            "members": members,
+        }
+    return out
+
+
 def _parse_m8(raw: Any) -> dict:
     if not isinstance(raw, dict):
         raw = {}
@@ -258,6 +285,7 @@ def parse_file(data: Any) -> EngineFile:
         records=_parse_records(data.get("records")),
         m8=_parse_m8(data.get("m8")),
         demands=_parse_demands(data.get("demands")),
+        entity_groups=_parse_entity_groups(data.get("entity_groups")),
     )
 
 
@@ -283,6 +311,14 @@ def serialize_file(engine_file: EngineFile) -> dict:
         },
         "demands": {
             target: dict(row) for target, row in engine_file.demands.items()
+        },
+        "entity_groups": {
+            gid: {
+                "id": gid,
+                "name": str(row.get("name") or ""),
+                "members": [str(m) for m in (row.get("members") or [])],
+            }
+            for gid, row in engine_file.entity_groups.items()
         },
     }
 
