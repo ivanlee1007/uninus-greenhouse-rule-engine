@@ -108,7 +108,7 @@ def resolve_action_data(action, context) -> dict:
 # --------------------------------------------------------------------------
 
 def build_dispatch_plan(rule, hit, group_name, *, now_iso,
-                        unit_by_threshold=None) -> list:
+                        unit_by_threshold=None, entity_groups=None) -> list:
     """One hit → the ordered execution steps of its rule's action sequence.
 
     Order is preserved exactly (the control-lane firewall already picked
@@ -118,6 +118,13 @@ def build_dispatch_plan(rule, hit, group_name, *, now_iso,
     per step. The plan builder is gate-agnostic: D5 / auto_master gating
     is projected by ``serialize_hit``'s ``would_execute`` and enforced in
     the shell — a judgment-lane hit still produces a plan.
+
+    Entity-group actions (``action.group``, decision ★3) expand HERE, in
+    the pure core: one action stays one step (``index`` unchanged) and
+    the resolved member list rides inside ``step["group"]``; ``target``
+    is blanked so no consumer can accidentally drive an empty target.
+    An unknown group id fails fast (ValueError) — the dry-run and the
+    live dispatch can never disagree about a group that does not exist.
     """
     context = build_placeholder_context(
         hit, group_name, now_iso=now_iso, unit_by_threshold=unit_by_threshold)
@@ -127,7 +134,7 @@ def build_dispatch_plan(rule, hit, group_name, *, now_iso,
             data = resolve_action_data(action, context)
         else:
             data = dict(action.data) if isinstance(action.data, dict) else {}
-        steps.append({
+        step = {
             "index": index,
             "kind": action.kind,
             "target": action.target,
@@ -136,7 +143,18 @@ def build_dispatch_plan(rule, hit, group_name, *, now_iso,
             "data": data,
             "delay_after": action.delay_after,
             "on_failure": action.on_failure,
-        })
+        }
+        if action.group:
+            eg = (entity_groups or {}).get(action.group)
+            if eg is None:
+                raise ValueError(f"unknown entity group {action.group!r}")
+            members = [str(m) for m in (eg.get("members") or [])]
+            step["group"] = {"id": action.group,
+                             "name": str(eg.get("name") or ""),
+                             "members": members,
+                             "member_count": len(members)}
+            step["target"] = ""
+        steps.append(step)
     return steps
 
 

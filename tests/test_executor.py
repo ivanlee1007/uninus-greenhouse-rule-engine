@@ -609,5 +609,63 @@ class TestDemandDriveService(unittest.TestCase):
             ("homeassistant", "turn_off"))
 
 
+class TestDispatchGroupPlan(unittest.TestCase):
+    """Entity-group actions expand in the PURE plan builder (decision ★3:
+    one action = one step, members ride inside the step; the shell drives
+    them one by one)."""
+
+    def _rule(self, *actions):
+        return Rule(id="r1", name="規則", actions=list(actions))
+
+    def _hit(self, rule):
+        return make_hit(rule=rule, snapshots=[compare_snap()])
+
+    def test_group_action_carries_members_in_step(self):
+        rule = self._rule(Action(kind="cover_close", group="g1"))
+        plan = executor.build_dispatch_plan(
+            rule, self._hit(rule), "群組", now_iso="t0",
+            entity_groups={"g1": {"id": "g1", "name": "全部上捲揚",
+                                  "members": ["cover.a", "cover.b"]}})
+        self.assertEqual(len(plan), 1)      # 一個 action = 一個 step
+        step = plan[0]
+        self.assertEqual(step["target"], "")
+        self.assertEqual(step["kind"], "cover_close")
+        self.assertEqual(step["group"]["id"], "g1")
+        self.assertEqual(step["group"]["name"], "全部上捲揚")
+        self.assertEqual(step["group"]["members"], ["cover.a", "cover.b"])
+        self.assertEqual(step["group"]["member_count"], 2)
+        self.assertEqual(step["on_failure"], "stop")
+
+    def test_unknown_group_fails_fast(self):
+        rule = self._rule(Action(kind="cover_close", group="nope"))
+        with self.assertRaises(ValueError):
+            executor.build_dispatch_plan(
+                rule, self._hit(rule), "群組", now_iso="t0",
+                entity_groups={"g1": {"id": "g1", "name": "x",
+                                      "members": []}})
+
+    def test_single_target_step_unchanged(self):
+        rule = self._rule(Action(kind="cover_close", target="cover.a"))
+        plan = executor.build_dispatch_plan(
+            rule, self._hit(rule), "群組", now_iso="t0", entity_groups={})
+        self.assertEqual(plan[0]["target"], "cover.a")
+        self.assertNotIn("group", plan[0])
+
+    def test_empty_group_zero_members(self):
+        rule = self._rule(Action(kind="device_turn_on", group="g1"))
+        plan = executor.build_dispatch_plan(
+            rule, self._hit(rule), "群組", now_iso="t0",
+            entity_groups={"g1": {"id": "g1", "name": "空群組",
+                                  "members": []}})
+        self.assertEqual(plan[0]["group"]["member_count"], 0)
+        self.assertEqual(plan[0]["group"]["members"], [])
+
+    def test_legacy_call_without_entity_groups_kwarg(self):
+        rule = self._rule(Action(kind="cover_close", target="cover.a"))
+        plan = executor.build_dispatch_plan(
+            rule, self._hit(rule), "群組", now_iso="t0")
+        self.assertEqual(plan[0]["target"], "cover.a")
+
+
 if __name__ == "__main__":
     unittest.main()
