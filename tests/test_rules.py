@@ -570,5 +570,49 @@ class TestMergeEngine(unittest.TestCase):
         self.assertEqual(thresholds[0].value, 2.0)
 
 
+class TestEntityGroup(unittest.TestCase):
+    def test_validate_ok_dedupe_and_order(self):
+        g = rules.validate_entity_group(
+            {"id": "g1", "name": "全部上捲揚",
+             "members": ["cover.a", "cover.b", "cover.a"]})
+        self.assertEqual(g.id, "g1")
+        self.assertEqual(g.name, "全部上捲揚")
+        self.assertEqual(g.members, ("cover.a", "cover.b"))
+
+    def test_validate_rejects_bad_shapes(self):
+        for bad in (
+            "junk",
+            {"id": "", "name": "x", "members": []},
+            {"id": "Bad ID", "name": "x", "members": []},
+            {"id": "g1", "name": "   ", "members": []},
+            {"id": "g1", "name": "x", "members": "cover.a"},
+            {"id": "g1", "name": "x", "members": ["not an entity"]},
+            {"id": "g1", "name": "x", "members": [None]},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                rules.validate_entity_group(bad)
+
+    def test_empty_members_allowed(self):
+        # 決策★6：空群組是合法設定——執行時記 no-members、不驅動。
+        g = rules.validate_entity_group({"id": "g1", "name": "x",
+                                         "members": []})
+        self.assertEqual(g.members, ())
+
+    def test_passthrough_and_missing_members(self):
+        g = rules.EntityGroup(id="g1", name="x", members=())
+        self.assertIs(rules.validate_entity_group(g), g)
+        g2 = rules.validate_entity_group({"id": "g1", "name": "x"})
+        self.assertEqual(g2.members, ())
+
+    def test_serialize_roundtrip(self):
+        expected = {"id": "g1", "name": "x", "members": ["switch.a"]}
+        g = rules.validate_entity_group(
+            {"id": "g1", "name": "x", "members": ["switch.a"]})
+        self.assertEqual(rules.serialize_entity_group(g), expected)
+        # dict（儲存列）输入也接受
+        self.assertEqual(rules.serialize_entity_group(dict(expected)),
+                         expected)
+
+
 if __name__ == "__main__":
     unittest.main()

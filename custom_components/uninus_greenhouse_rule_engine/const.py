@@ -58,6 +58,9 @@ PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # --- Id formats (same as the family nutrient-tank schema) ---------------------
 ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 SERVICE_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+# Entity-group ids (v3 storage / action.group references) — same charset
+# as rule-group ids so both surfaces share one format.
+GROUP_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 EVENT_TYPE_RE = re.compile(r"^[a-z0-9_]+$")
 
 # --- Evaluation safety -----------------------------------------------------------

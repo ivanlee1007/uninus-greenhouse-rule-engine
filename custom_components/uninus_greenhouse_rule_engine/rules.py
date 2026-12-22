@@ -18,7 +18,8 @@ try:  # package import (runtime)
         ACTION_KINDS, ACTUATION_KINDS, BAND_ZONES, CONDITION_KINDS,
         DEFAULT_RULE_COOLDOWN,
         DEFAULT_STEP, EDGE_DIRECTIONS, ENGINE_FORMAT, ENGINE_VERSION,
-        ENTITY_RE, EVENT_TYPE_RE, MAX_CONDITION_DEPTH, ON_FAILURE_MODES,
+        ENTITY_RE, EVENT_TYPE_RE, GROUP_ID_RE, MAX_CONDITION_DEPTH,
+        ON_FAILURE_MODES,
         PLACEHOLDER_KEYS, PLACEHOLDER_RE, RULE_LOGIC, RULE_OPS, SERVICE_RE,
         SHARED_DEMAND_KINDS, SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS,
         WIDE_MAX, WIDE_MIN,
@@ -28,7 +29,8 @@ except ImportError:  # flat import — unit tests add the component dir
         ACTION_KINDS, ACTUATION_KINDS, BAND_ZONES, CONDITION_KINDS,
         DEFAULT_RULE_COOLDOWN,
         DEFAULT_STEP, EDGE_DIRECTIONS, ENGINE_FORMAT, ENGINE_VERSION,
-        ENTITY_RE, EVENT_TYPE_RE, MAX_CONDITION_DEPTH, ON_FAILURE_MODES,
+        ENTITY_RE, EVENT_TYPE_RE, GROUP_ID_RE, MAX_CONDITION_DEPTH,
+        ON_FAILURE_MODES,
         PLACEHOLDER_KEYS, PLACEHOLDER_RE, RULE_LOGIC, RULE_OPS, SERVICE_RE,
         SHARED_DEMAND_KINDS, SOURCE_LOSS_POLICIES, STATE_OPS, TRIGGERS,
         WIDE_MAX, WIDE_MIN,
@@ -140,11 +142,68 @@ class ThresholdItem:
         return max(self.min_value, min(self.max_value, value))
 
 
+@dataclass(frozen=True)
+class EntityGroup:
+    """A named, reusable member list for actuation actions (v3 storage).
+
+    One action carrying ``group`` drives every member — the fan-out lives
+    in the dispatch plan, never in the rule authoring surface. Members are
+    plain entity_ids; domain compatibility with the action kind is NOT
+    enforced here (a wrong-domain member fails per-member at dispatch and
+    the card warns at edit time). Empty members are legal (decision ★6):
+    execution logs no-members and drives nothing.
+    """
+
+    id: str
+    name: str
+    members: tuple = ()
+
+
 def rule_lane(rule) -> str:
     """control = drives a physical entity (first-match lane); judgment otherwise."""
     if any(action.kind in ACTUATION_KINDS for action in rule.actions):
         return "control"
     return "judgment"
+
+
+def validate_entity_group(raw) -> EntityGroup:
+    """One stored/WS entity-group row -> EntityGroup (idempotent).
+
+    Format-only at this layer: member EXISTENCE and action-reference
+    checks need the EngineFile and live in the runtime save path.
+    """
+    if isinstance(raw, EntityGroup):
+        return raw
+    if not isinstance(raw, dict):
+        raise ValueError("entity group must be an object")
+    gid = str(raw.get("id") or "").strip()
+    if not GROUP_ID_RE.fullmatch(gid):
+        raise ValueError("entity group id must match [a-z0-9_]{1,64}")
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ValueError("entity group needs a name (alias)")
+    members_raw = raw.get("members")
+    if members_raw is None:
+        members_raw = []
+    if not isinstance(members_raw, (list, tuple)):
+        raise ValueError("entity group members must be a list")
+    seen, members = set(), []
+    for m in members_raw:
+        m = str(m).strip()
+        if not _entity_ok(m):
+            raise ValueError(
+                f"entity group member is not a valid entity_id: {m!r}")
+        if m not in seen:
+            seen.add(m)
+            members.append(m)
+    return EntityGroup(id=gid, name=name, members=tuple(members))
+
+
+def serialize_entity_group(eg) -> dict:
+    """Plain-JSON shape of one entity group (dict rows accepted)."""
+    if not isinstance(eg, EntityGroup):
+        eg = validate_entity_group(eg)
+    return {"id": eg.id, "name": eg.name, "members": list(eg.members)}
 
 
 # --------------------------------------------------------------------------
