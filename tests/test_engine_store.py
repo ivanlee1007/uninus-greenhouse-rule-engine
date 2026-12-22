@@ -704,3 +704,92 @@ class TestEngineBackup(unittest.TestCase):
             store._parse_issues = ["group g1 rule #1: junk — rule skipped"]
             res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
             self.assertIsNone(res)
+
+
+class TestEngineBackupUI(unittest.TestCase):
+    """v0.6.0: backup listing + download for the card UI — prefix filter,
+    newest-first, and strict name validation (no traversal)."""
+
+    def _make(self, tmpdir):
+        class FakeConfig:
+            def path(self, *parts):
+                p = os.path.join(tmpdir, *parts)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                return p
+
+        class FakeHass:
+            config = FakeConfig()
+
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        class FakeStore:
+            def __init__(self, hass, minor, key):
+                self.key = key
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, data):
+                pass
+
+            async def async_remove(self):
+                pass
+
+        original = engine_store._EngineFileStore
+        engine_store._EngineFileStore = FakeStore
+        try:
+            store = engine_store.EngineStore(FakeHass(), "eid1")
+        finally:
+            engine_store._EngineFileStore = original
+        return store
+
+    def test_listing_prefix_filter_and_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            ef = engine_store.EngineFile()
+            for _ in range(2):
+                asyncio.run(store.async_backup(ef, "bk", 5))
+                time.sleep(1.05)
+            directory = os.path.join(tmp, "bk")
+            with open(os.path.join(directory, "engine-OTHER-20200101-000000.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            with open(os.path.join(directory, "notes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            rows = store.backup_listing("bk")
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(r["name"].startswith("engine-eid1-") for r in rows))
+            self.assertGreaterEqual(rows[0]["mtime"], rows[1]["mtime"])
+            self.assertTrue(all(r["size"] > 0 for r in rows))
+
+    def test_listing_missing_dir_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            self.assertEqual(store.backup_listing("no-such-dir"), [])
+
+    def test_download_valid_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
+            name = os.path.basename(res["path"])
+            got = asyncio.run(store.backup_download("bk", name))
+            self.assertIsNotNone(got)
+            data = json.loads(got["content"])
+            self.assertEqual(data["version"], engine_store.ENGINE_STORAGE_VERSION)
+
+    def test_download_refuses_traversal_and_shapes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make(tmp)
+            res = asyncio.run(store.async_backup(engine_store.EngineFile(), "bk", 5))
+            name = os.path.basename(res["path"])
+            for bad in [
+                "../secret.json",
+                "engine-OTHER-20200101-000000.json",
+                name + ".tmp",
+                "engine-eid1-20200101-000000.json",  # pattern-ok but missing
+                "",
+                "engine-eid1-../x.json",
+            ]:
+                self.assertIsNone(
+                    asyncio.run(store.backup_download("bk", bad)), f"refused? {bad!r}"
+                )

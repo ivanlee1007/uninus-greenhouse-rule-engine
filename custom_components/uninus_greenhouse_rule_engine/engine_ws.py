@@ -505,3 +505,65 @@ async def ws_storage_reset(hass: HomeAssistant, connection, msg) -> None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
     connection.send_result(msg["id"], runtime.storage_reset())
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/backup_list", vol.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_backup_list(hass: HomeAssistant, connection, msg) -> None:
+    """This entry's backup files (newest first) — the card's download
+    list (v0.6.0). Only the entry's own ``engine-<eid>-<stamp>.json``
+    files are ever listed."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(msg["id"], {"files": runtime.backup_listing()})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/backup_download",
+        vol.Required("entry_id"): str,
+        vol.Required("name"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_backup_download(hass: HomeAssistant, connection, msg) -> None:
+    """Read one backup file for download — the name must match the
+    entry's backup pattern exactly (no traversal; v0.6.0)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    result = await runtime.backup_download(msg["name"])
+    if result is None:
+        _send_error(
+            connection, msg["id"], "not_found",
+            "Backup file not available (bad name or missing)",
+        )
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/backup_now", vol.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_backup_now(hass: HomeAssistant, connection, msg) -> None:
+    """Immediate one-shot backup（立即備份, v0.6.0）. Degraded storage
+    skips (the store guard) — reported as ok=false so the card can say
+    why nothing happened."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    result = await runtime.trigger_backup()
+    if result is None:
+        connection.send_result(msg["id"], {"ok": False, "reason": "degraded"})
+        return
+    connection.send_result(msg["id"], {"ok": True, **result})

@@ -510,6 +510,24 @@ class RuleRuntime:
         """Re-read backup options and reschedule (options-flow update)."""
         self._schedule_backup()
 
+    def backup_listing(self) -> list:
+        """This entry's backup files, newest first (v0.6.0 card UI)."""
+        return self._store.backup_listing(self.backup_dir)
+
+    async def backup_download(self, name: str):
+        """Read one backup file for download (v0.6.0)."""
+        return await self._store.backup_download(self.backup_dir, name)
+
+    async def trigger_backup(self):
+        """Immediate one-shot backup（立即備份）. Returns the store
+        result, or None when skipped (degraded guard decides)."""
+        result = await self._store.async_backup(
+            self._file, self.backup_dir, self.backup_keep
+        )
+        if result:
+            self._last_backup = result
+        return result
+
     def _backup_file_count(self) -> int:
         """Per-entry backup files present in the backup dir (best effort)."""
         try:

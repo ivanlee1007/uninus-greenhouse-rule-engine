@@ -33,6 +33,7 @@ Corrupt files degrade to empty state — never block setup (M8 precedent).
 from __future__ import annotations
 import json
 import os
+import re
 import time
 
 import logging
@@ -489,6 +490,11 @@ def _write_text(path: str, text: str) -> None:
         fh.write(text)
 
 
+def _read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
 class _EngineFileStore(Store):
     """Store subclass — envelope-version upgrades must never brick loads.
 
@@ -721,6 +727,54 @@ class EngineStore:
         except Exception:
             _LOGGER.warning(
                 "Engine backup failed for entry %s", self._entry_id, exc_info=True
+            )
+            return None
+
+    def backup_listing(self, backup_dir: str) -> list:
+        """This entry's backup files, newest first (v0.6.0 card UI).
+
+        Only ``engine-<entry_id>-<stamp>.json`` files in ``backup_dir`` —
+        nothing else is ever listed. Returns [{"name", "size", "mtime"}],
+        newest first, capped at 50. Sync + cheap: a small directory.
+        """
+        try:
+            directory = self._hass.config.path(backup_dir)
+            prefix = f"engine-{self._entry_id}-"
+            rows = []
+            for name in os.listdir(directory):
+                if not (name.startswith(prefix) and name.endswith(".json")):
+                    continue
+                try:
+                    st = os.stat(os.path.join(directory, name))
+                except OSError:
+                    continue
+                rows.append({"name": name, "size": st.st_size,
+                             "mtime": st.st_mtime})
+            rows.sort(key=lambda r: r["mtime"], reverse=True)
+            return rows[:50]
+        except Exception:
+            return []
+
+    async def backup_download(self, backup_dir: str, name: str):
+        """Read one backup file for download (v0.6.0).
+
+        The name must match ``engine-<entry_id>-<YYYYmmdd-HHMMSS>.json``
+        EXACTLY — no separators, no traversal, nothing else; >10 MB is
+        refused. Returns {"name", "content"} or None.
+        """
+        pattern = rf"engine-{self._entry_id}-\d{{8}}-\d{{6}}\.json"
+        if not re.fullmatch(pattern, name or ""):
+            _LOGGER.warning("Backup download refused: bad name %r", name)
+            return None
+        try:
+            path = os.path.join(self._hass.config.path(backup_dir), name)
+            if os.path.getsize(path) > 10 * 1024 * 1024:
+                return None
+            text = await self._hass.async_add_executor_job(_read_text, path)
+            return {"name": name, "content": text}
+        except Exception:
+            _LOGGER.warning(
+                "Backup download failed for %s", name, exc_info=True
             )
             return None
 

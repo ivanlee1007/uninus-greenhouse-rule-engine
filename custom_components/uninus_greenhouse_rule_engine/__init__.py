@@ -122,6 +122,9 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_demand_rearm,
         engine_ws.ws_storage_health,
         engine_ws.ws_storage_reset,
+        engine_ws.ws_backup_list,
+        engine_ws.ws_backup_download,
+        engine_ws.ws_backup_now,
     ):
         websocket_api.async_register_command(hass, command)
 

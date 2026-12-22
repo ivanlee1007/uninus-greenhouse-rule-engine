@@ -92,4 +92,10 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
   目錄預設 `<config>/backups/uninus_greenhouse_rule_engine`
 
 選項：`backup_enabled`／`backup_interval_minutes`／`backup_keep`／`backup_dir`。
+
+**備份檔管理（v0.6.0）**：`backup_list` WS（本 entry 備份檔列表——最新優先、
+只列 `engine-<entry_id>-<stamp>.json`）、`backup_download` WS（下載單檔——檔名
+必須精確符合 pattern，拒絕任何遍歷；>10 MB 拒絕）、`backup_now` WS
+（立即備份一次——降級狀態跳過並回報原因）。卡片 v0.9.0「資料」分頁
+提供下載列表＋立即備份按鈕。
 狀態經 `storage_health` WS 可見（backup_enabled／last_backup／backup_files）。
