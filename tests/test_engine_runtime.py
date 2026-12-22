@@ -2,8 +2,8 @@
 
 These pin the entry-level pass that the HA-coupled ``RuleRuntime`` shell
 drives on every sensor change / timer tick: group evaluation -> fire policy
--> record shaping -> threshold resolution -> M8 import selection and
-installation. Everything here is pure; the HA shell stays thin by design.
+-> record shaping -> threshold resolution. Everything here is pure; the HA
+shell stays thin by design.
 """
 import os
 import sys
@@ -20,12 +20,11 @@ import engine_runtime
 from engine import RuleHit, build_sensor_index, new_runtime_entry
 from engine_runtime import (
     affected_groups, build_record, build_threshold_index, evaluate_entry,
-    group_from_state, install_m8_import, prune_runtime, reset_group_history,
-    resolve_threshold_values, runtime_views, select_m8_imports,
+    group_from_state, prune_runtime, reset_group_history,
+    resolve_threshold_values, runtime_views,
     serialize_hit, structural_faults, suppressed_hits,
 )
-from engine_store import EngineFile, GroupState
-from m8_import import normalize_m8
+from engine_store import GroupState
 from rules import ThresholdItem, validate_group, validate_rule
 
 
@@ -61,25 +60,6 @@ def mk_rule(conditions=None, actions=None, **kw):
 
 def mk_group(rules, gid="g1", name="G", **kw):
     return validate_group({"id": gid, "name": name, "rules": rules, **kw})
-
-
-M8_RULES = [
-    {
-        "id": "abc123",
-        "name": "強風關閉",
-        "enabled": True,
-        "logic": "all",
-        "cooldown": 180,
-        "conditions": [
-            {"sensor": "sensor.wind", "op": "gt", "value": 10},
-        ],
-        "actions": [{"kind": "cover_close", "target": "cover.north"}],
-    },
-]
-M8_THRESHOLDS = [
-    {"id": "th_custom", "name": "自訂門檻", "value": 5.0, "unit": "m/s",
-     "min": 0.0, "max": 50.0, "step": 0.5},
-]
 
 
 class TestRuntimeViews(unittest.TestCase):
@@ -561,77 +541,6 @@ class TestStructuralFaults(unittest.TestCase):
         group = mk_group([mk_rule(conditions=nested)])
         faults = structural_faults(group, [], set())
         self.assertEqual(faults, ["sensor sensor.deep not found"])
-
-
-class TestSelectM8Imports(unittest.TestCase):
-    def _candidates(self):
-        return [
-            {"entry_id": "e1", "title": "A", "rule_count": 3},
-            {"entry_id": "e2", "title": "B", "rule_count": 0},
-            {"entry_id": "e3", "title": "C", "rule_count": 2},
-            {"entry_id": "e4", "title": "D", "rule_count": 1},
-        ]
-
-    def test_filters_imported_dismissed_and_empty(self):
-        m8 = {"imported": {"e3": {"group_id": "g", "imported_at": 1.0}},
-              "dismissed": ["e4"]}
-        selected = select_m8_imports(self._candidates(), m8)
-        self.assertEqual([c["entry_id"] for c in selected], ["e1"])
-
-    def test_empty_section_imports_all_with_rules(self):
-        selected = select_m8_imports(self._candidates(), {})
-        self.assertEqual([c["entry_id"] for c in selected], ["e1", "e3", "e4"])
-
-
-class TestInstallM8Import(unittest.TestCase):
-    def _result(self):
-        return normalize_m8(M8_RULES, M8_THRESHOLDS, group_name="捲揚因果 M8")
-
-    def test_new_import_creates_group_marks_imported(self):
-        engine_file = EngineFile()
-        result = self._result()
-        gs = install_m8_import(engine_file, "rc1", result, now=1234.5)
-        self.assertEqual(len(engine_file.groups), 1)
-        self.assertIn(gs.group_id, engine_file.groups)
-        self.assertEqual(gs.name, "捲揚因果 M8")
-        self.assertEqual([r.id for r in gs.rules], ["abc123"])
-        self.assertEqual(len(engine_file.thresholds), 1)
-        self.assertTrue(engine_file.thresholds[0].exported)
-        self.assertEqual(
-            engine_file.m8["imported"]["rc1"],
-            {"group_id": gs.group_id, "imported_at": 1234.5},
-        )
-
-    def test_reimport_updates_existing_group_in_place(self):
-        engine_file = EngineFile()
-        result = self._result()
-        first = install_m8_import(engine_file, "rc1", result, now=1.0)
-        second_result = normalize_m8(
-            M8_RULES + [dict(M8_RULES[0], id="xyz789", name="第二條")],
-            M8_THRESHOLDS, group_name="捲揚因果 M8")
-        second = install_m8_import(engine_file, "rc1", second_result, now=2.0)
-        self.assertEqual(second.group_id, first.group_id)
-        self.assertEqual(len(engine_file.groups), 1)
-        self.assertEqual(
-            sorted(r.id for r in engine_file.groups[first.group_id].rules),
-            ["abc123", "xyz789"],
-        )
-
-    def test_threshold_merge_by_id(self):
-        engine_file = EngineFile()
-        engine_file.thresholds.append(
-            ThresholdItem(id="th_custom", name="舊", value=1.0))
-        result = self._result()
-        install_m8_import(engine_file, "rc1", result, now=3.0)
-        self.assertEqual(len(engine_file.thresholds), 1)
-        self.assertEqual(engine_file.thresholds[0].value, 5.0)
-        self.assertEqual(engine_file.thresholds[0].name, "自訂門檻")
-
-    def test_install_clears_dismissed(self):
-        engine_file = EngineFile()
-        engine_file.m8["dismissed"] = ["rc1"]
-        install_m8_import(engine_file, "rc1", self._result(), now=4.0)
-        self.assertEqual(engine_file.m8["dismissed"], [])
 
 
 if __name__ == "__main__":

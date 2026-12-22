@@ -10,9 +10,7 @@ One config entry = one rule-engine instance. Setup order matters:
    convergence tick, sync views WITHOUT firing;
 5. register the WS commands once per HA instance (hass-level flag; the
    commands are entry-bound by payload and admin-only);
-6. M8 auto-import (decision 1): eligible rollup-causal entries appear by
-   default — best effort, never fatal to setup;
-7. update listener: options-only changes (the D5 switch) refresh entities
+6. update listener: options-only changes (the D5 switch) refresh entities
    in place; data changes reload the entry.
 
 Unload flushes the engine file BEFORE dropping entry data (the M4 lesson:
@@ -59,19 +57,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime.async_start()
 
     _register_engine_ws(hass)
-
-    # Decision 1: M8 rules appear BY DEFAULT after install. Best effort —
-    # a bridge failure is logged, never fatal to setup.
-    imported = await runtime.m8_auto_import()
-    if imported:
-        _LOGGER.info(
-            "Auto-imported M8 rules from rollup-causal: %s",
-            ", ".join(
-                f"{item['rc_entry_id']}→{item['group_id']}"
-                f" ({item['rules']} rules)"
-                for item in imported
-            ),
-        )
 
     entry.async_on_unload(entry.add_update_listener(_async_handle_entry_update))
     return True
@@ -122,8 +107,6 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_records_list,
         engine_ws.ws_engine_export,
         engine_ws.ws_engine_import,
-        engine_ws.ws_m8_scan,
-        engine_ws.ws_m8_import,
         engine_ws.ws_demands_list,
         engine_ws.ws_demand_rearm,
     ):

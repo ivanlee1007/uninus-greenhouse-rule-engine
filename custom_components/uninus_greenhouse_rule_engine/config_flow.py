@@ -2,9 +2,8 @@
 
 One config entry = one rule-engine instance (a name). Rule groups are
 STORAGE-ONLY objects inside the per-entry engine file — not config
-subentries — so the flow stays minimal and the M8 default import (decision
-1) needs no registry race: a group can appear by a plain storage write the
-moment the integration is installed.
+subentries — so the flow stays minimal and a group can appear by a plain
+storage write with no registry race.
 
 The options flow carries the D5 switch (``actuation_enabled``, default OFF):
 M1 is the read path — the option is stored and surfaced but gates nothing

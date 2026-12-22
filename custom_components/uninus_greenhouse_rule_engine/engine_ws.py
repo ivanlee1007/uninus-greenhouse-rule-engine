@@ -2,7 +2,7 @@
 
 The companion card drives the whole engine surface through these: groups
 list/save/delete/flags, dry-run test, thresholds list/save/set-value,
-records, export/import, and the M8 (rollup-causal) bridge scan/import.
+records, export/import, and the shared-demand surface (list/rearm).
 
 Every mutation is atomic: validate the whole payload FIRST, mutate the
 storage file second, persist third (the rc rules_ws contract — one bad rule
@@ -22,7 +22,6 @@ from .const import DOMAIN
 from .runtime import (
     AdoptedThresholdError,
     ClaimConflictError,
-    M8Error,
     RuleRuntime,
 )
 
@@ -96,8 +95,7 @@ async def ws_group_save(hass: HomeAssistant, connection, msg) -> None:
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_group_delete(hass: HomeAssistant, connection, msg) -> None:
-    """Delete one group. A deleted M8-imported group dismisses its source
-    entry so the auto-import never resurrects it."""
+    """Delete one group."""
     runtime = _runtime(hass, msg["entry_id"])
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
@@ -310,58 +308,6 @@ async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
         return
     except ValueError as err:
         _send_error(connection, msg["id"], "invalid_payload", str(err))
-        return
-    connection.send_result(msg["id"], result)
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/m8_scan",
-        vol.Required("entry_id"): str,
-    }
-)
-@websocket_api.require_admin
-@websocket_api.async_response
-async def ws_m8_scan(hass: HomeAssistant, connection, msg) -> None:
-    """Candidate rollup-causal entries with M8 rule counts + import state."""
-    runtime = _runtime(hass, msg["entry_id"])
-    if runtime is None:
-        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
-        return
-    try:
-        candidates = await runtime.m8_scan()
-    except M8Error as err:
-        _send_error(connection, msg["id"], "m8_error", str(err))
-        return
-    connection.send_result(msg["id"], {"candidates": candidates})
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/m8_import",
-        vol.Required("entry_id"): str,
-        vol.Required("rc_entry_id"): str,
-        vol.Optional("group_name"): str,
-    }
-)
-@websocket_api.require_admin
-@websocket_api.async_response
-async def ws_m8_import(hass: HomeAssistant, connection, msg) -> None:
-    """Import one rollup-causal entry (FORCE: overrides imported/dismissed
-    markers; re-import updates the group in place)."""
-    runtime = _runtime(hass, msg["entry_id"])
-    if runtime is None:
-        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
-        return
-    try:
-        result = await runtime.m8_import(
-            msg["rc_entry_id"], group_name=msg.get("group_name")
-        )
-    except ClaimConflictError as err:
-        _send_error(connection, msg["id"], "claim_conflict", str(err))
-        return
-    except M8Error as err:
-        _send_error(connection, msg["id"], "m8_error", str(err))
         return
     connection.send_result(msg["id"], result)
 

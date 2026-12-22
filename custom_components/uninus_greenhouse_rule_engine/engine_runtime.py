@@ -23,10 +23,6 @@ sensor change / timer tick:
   (requirement 4: only the groups whose inputs actually moved re-evaluate);
 - ``serialize_hit`` — one hit as the dry-run / WS response shape, with the
   ``would_execute`` projection for the M2 executor;
-- ``select_m8_imports`` / ``install_m8_import`` — decision-1 M8 import:
-  pick the rollup-causal entries not yet imported/dismissed and install the
-  normalized payload as a storage-only group (pure storage write, no
-  registry churn).
 
 Audit semantics (M8 parity, user decision 2026-12-21): a fire produces the
 bus event + record + counter regardless of ``actuation_enabled`` (D5); D5
@@ -41,7 +37,6 @@ try:  # package import (runtime)
     from .const import NO_READING
     from .engine import RuleHit, apply_fire_policy, evaluate_group
     from .engine_store import EngineFile, GroupState
-    from .m8_import import M8Import
     from .rules import ConditionGroup, RuleGroup, new_id, serialize_action
 except ImportError:  # flat import — unit tests add the component dir
     from const import NO_READING  # type: ignore[no-redef]
@@ -49,7 +44,6 @@ except ImportError:  # flat import — unit tests add the component dir
         RuleHit, apply_fire_policy, evaluate_group,
     )
     from engine_store import EngineFile, GroupState  # type: ignore[no-redef]
-    from m8_import import M8Import  # type: ignore[no-redef]
     from rules import (  # type: ignore[no-redef]
         ConditionGroup, RuleGroup, new_id, serialize_action,
     )
@@ -364,70 +358,3 @@ def structural_faults(group, thresholds, known_entities) -> list:
     return sorted(faults)
 
 
-# --------------------------------------------------------------------------
-# M8 import (decision 1)
-# --------------------------------------------------------------------------
-
-def select_m8_imports(candidates, m8_section) -> list:
-    """Rollup-causal entries eligible for import.
-
-    ``candidates``: ``[{"entry_id", "title", "rule_count"}, ...]``;
-    ``m8_section``: the engine file's ``m8`` dict. Entries with no rules,
-    already imported, or explicitly dismissed (the user deleted the imported
-    group) are filtered out — a deleted import never resurrects.
-    """
-    imported = (m8_section or {}).get("imported") or {}
-    dismissed = (m8_section or {}).get("dismissed") or []
-    return [
-        dict(c) for c in candidates
-        if int(c.get("rule_count") or 0) > 0
-        and c.get("entry_id") not in imported
-        and c.get("entry_id") not in dismissed
-    ]
-
-
-def install_m8_import(engine_file: EngineFile, rc_entry_id: str,
-                      result: M8Import, now: float) -> GroupState:
-    """Install one normalized M8 payload into the engine file (pure).
-
-    First import creates the group; re-import of the same rc entry updates
-    its rules IN PLACE — the user's name / enabled / auto_master edits and
-    the group identity survive. Thresholds merge by id (the rc side is the
-    source for its own exported thresholds). The imported marker is written
-    and any prior dismissal cleared (an explicit import overrides it).
-    """
-    m8 = engine_file.m8
-    imported = m8.setdefault("imported", {})
-    dismissed = m8.setdefault("dismissed", [])
-    src = result.groups[0] if result.groups else None
-
-    prior = imported.get(rc_entry_id) or {}
-    gid = str(prior.get("group_id") or "")
-    if gid and gid in engine_file.groups:
-        gs = engine_file.groups[gid]
-        gs.rules = list(src.rules) if src is not None else []
-    else:
-        gid = src.id if src is not None else new_id()
-        while gid in engine_file.groups:
-            gid = new_id()
-        gs = GroupState(
-            group_id=gid,
-            name=src.name if src is not None else "Imported M8 rules",
-            enabled=True,
-            auto_master=True,
-            rules=list(src.rules) if src is not None else [],
-        )
-        engine_file.groups[gid] = gs
-
-    position = {item.id: i for i, item in enumerate(engine_file.thresholds)}
-    for item in result.thresholds:
-        if item.id in position:
-            engine_file.thresholds[position[item.id]] = item
-        else:
-            position[item.id] = len(engine_file.thresholds)
-            engine_file.thresholds.append(item)
-
-    imported[rc_entry_id] = {"group_id": gid, "imported_at": now}
-    if rc_entry_id in dismissed:
-        dismissed.remove(rc_entry_id)
-    return gs

@@ -5,7 +5,7 @@ component dir to sys.path). Evaluation semantics live in ``engine.py``;
 this module owns the data shapes, their validation boundary and the
 versioned storage envelope. M8 (uninus-greenhouse-rollup-causal) rule
 semantics are a subset: flat condition lists normalize to a single-root
-condition group (see ``m8_import.py``).
+condition group.
 """
 from __future__ import annotations
 

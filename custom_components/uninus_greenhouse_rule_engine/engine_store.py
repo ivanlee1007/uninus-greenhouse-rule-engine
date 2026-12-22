@@ -23,10 +23,10 @@ Shape (version 1)::
              "dismissed": ["<rc_entry_id>..."]}
     }
 
-The ``m8`` section tracks rollup-causal import provenance (decision 1):
-``imported`` prevents re-importing entries the user has already accepted;
-``dismissed`` records entries whose imported group the user DELETED — a
-deleted import must never resurrect on restart.
+The ``m8`` section tracks rollup-causal import provenance (decision 1).
+The M8 import feature is RETIRED (2026-12-22): the section is now inert —
+kept so already-imported groups round-trip their history unchanged; only
+the parse/serialize round-trip touches it.
 
 Corrupt files degrade to empty state — never block setup (M8 precedent).
 """

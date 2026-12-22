@@ -104,17 +104,3 @@ FEEDBACK_TIMEOUT_SECONDS = 15.0
 # hass-ready yet (v0.4.1 lesson — an immediate write would be skipped).
 REBUILD_REFRESH_DELAY = 1.5
 
-# --- M8 bridge (read-only cross-integration coupling) --------------------------
-# The engine imports rollup-causal M8 rule sets (decision 1) by READING
-# their storage files and entity registry — never their code, never their
-# state. These constants are the contract; if rollup-causal changes its
-# storage layout or unique-id scheme, update them here.
-RC_DOMAIN = "uninus_greenhouse_rollup_causal"
-RC_RULES_STORAGE_VERSION = 2
-RC_RULES_KEY_PREFIX = f"{RC_DOMAIN}_rules_"
-# The six builtin verdict threshold keys (rollup-causal const THRESHOLD_KEYS).
-RC_THRESHOLD_KEYS = (
-    "th_up_wind", "th_up_low_temp",
-    "th_s1_wind", "th_s2_wind",
-    "th_s1_low_temp", "th_s2_low_temp",
-)

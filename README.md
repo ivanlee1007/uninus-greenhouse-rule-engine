@@ -18,7 +18,7 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 | # | 決策 |
 |---|---|
-| 1 | rollup-causal 內建 M8 規則**保留**；安裝整合後以正規化規則形式顯示在規則編輯器，使用者可自由修改／刪除 |
+| 1 | rollup-causal 內建 M8 規則**保留**；安裝整合後以正規化規則形式顯示在規則編輯器，使用者可自由修改／刪除（**2026-12-22 更新：M8 自動匯入功能已退休**——已匯入群組保留為一般群組、provenance 資料隨檔留存；不再自動匯入新 entry） |
 | 2 | 門檻值匯出預設**不匯出**（per-門檻 opt-in；匯出時產生 number entity） |
 | 3 | 命名：整合 `uninus_greenhouse_rule_engine`、卡片 repo `uninus-greenhouse-rule-engine-card` |
 | 4 | 邊緣觸發、共用需求聚合、最大運轉、輸出回授驗證 — **全部留 v1** |

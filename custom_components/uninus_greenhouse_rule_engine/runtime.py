@@ -1,4 +1,4 @@
-"""HA-coupled runtime shell (M1) — storage, dispatch, audit, M8 bridge.
+"""HA-coupled runtime shell (M1) — storage, dispatch, audit.
 
 The pure semantics live in ``rules`` / ``engine`` / ``engine_runtime``; this
 module is the thin Home Assistant shell that drives them:
@@ -18,10 +18,9 @@ module is the thin Home Assistant shell that drives them:
 - config mutations (group/rule/threshold save/delete, threshold value write,
   dry run, export/import) for the WS surface, each atomic (validate first,
   mutate second);
-- the M8 import bridge (decision 1): reads rollup-causal rule storage files
-  and entity-registry unique ids — NEVER their code or state — normalizes
-  through the pure ``m8_import`` layer and installs the result as a
-  storage-only group. Auto-import on setup makes M8 rules appear by default.
+- the rollup-causal M8 bridge (decision 1) is RETIRED (2026-12-22): groups
+  imported earlier stay as regular groups; the storage ``m8`` provenance
+  section is kept inert (round-trips unchanged).
 
 Entity coordination follows the v0.4.1 lesson: persistent per-id maps,
 remove/add only what truly changed, a grace window before re-creating an
@@ -41,7 +40,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
-from homeassistant.helpers.storage import Store
 
 from .const import (
     CONVERGENCE_TICK_SECONDS,
@@ -49,10 +47,6 @@ from .const import (
     DOMAIN,
     EVENT_RULE_FIRED,
     REBUILD_REFRESH_DELAY,
-    RC_DOMAIN,
-    RC_RULES_KEY_PREFIX,
-    RC_RULES_STORAGE_VERSION,
-    RC_THRESHOLD_KEYS,
     SAVE_DEBOUNCE_SECONDS,
 )
 from .engine import (
@@ -68,12 +62,10 @@ from .engine_runtime import (
     build_threshold_index,
     evaluate_entry,
     group_from_state,
-    install_m8_import,
     prune_runtime,
     reset_group_history,
     resolve_threshold_values,
     runtime_views,
-    select_m8_imports,
     serialize_hit,
     structural_faults,
     suppressed_hits,
@@ -88,7 +80,6 @@ from .executor import (
     target_claims,
 )
 from .ha_executor import EntryExecutor
-from .m8_import import M8Import, normalize_m8
 from .rules import (
     parse_engine,
     rule_lane,
@@ -112,10 +103,6 @@ SEMANTICS = (
     "over-long runs (max-runtime); M2-E aggregates shared demands (OR over "
     "member rules, gated freeze, restart disarms — never auto re-enables)"
 )
-
-
-class M8Error(Exception):
-    """The M8 bridge could not complete (unreadable storage, bad payload)."""
 
 
 class AdoptedThresholdError(Exception):
@@ -514,15 +501,6 @@ class RuleRuntime:
         if group_id not in self._file.groups:
             return False
         del self._file.groups[group_id]
-        # A deleted M8-imported group dismisses its source entry so the
-        # auto-import never resurrects it (decision 1: delete is final until
-        # the user imports explicitly again).
-        imported = (self._file.m8 or {}).get("imported") or {}
-        for rc_entry_id, marker in list(imported.items()):
-            if (marker or {}).get("group_id") == group_id:
-                dismissed = self._file.m8.setdefault("dismissed", [])
-                if rc_entry_id not in dismissed:
-                    dismissed.append(rc_entry_id)
         self._prune_runtime()
         self._after_structure_change()
         return True
@@ -668,8 +646,7 @@ class RuleRuntime:
         Entity-id hygiene: a binding is kept only when THIS instance's
         registry confirms it as the engine's own entity for the same
         threshold id. Cross-instance exports and rollup-causal adoptions are
-        cleared and re-reconciled (M8 adoption is restored by an explicit
-        ``m8_import`` — the WS command force-imports even when marked).
+        cleared and re-reconciled.
         """
         groups, thresholds = parse_engine(payload)
         validate_engine(groups, thresholds)
@@ -840,140 +817,6 @@ class RuleRuntime:
     def runtime_snapshot(self) -> dict:
         """Per-rule bookkeeping rows (copies) for the WS surface."""
         return {rid: dict(row) for rid, row in self._file.runtime.items()}
-
-    # ---------------------------------------------------------- M8 bridge
-    async def m8_scan(self) -> list:
-        """Candidate rollup-causal entries with their M8 rule counts."""
-        candidates = []
-        for rc_entry in self._hass.config_entries.async_entries(RC_DOMAIN):
-            data = await self._read_rc_rules(rc_entry.entry_id)
-            rules = (data or {}).get("rules") or []
-            candidates.append({
-                "entry_id": rc_entry.entry_id,
-                "title": rc_entry.title,
-                "rule_count": len(rules) if isinstance(rules, list) else 0,
-            })
-        return candidates
-
-    async def m8_auto_import(self) -> list:
-        """Decision 1: M8 rules appear BY DEFAULT after install — import every
-        eligible rc entry (not yet imported, not dismissed). Best effort: a
-        bridge failure is logged, never fatal to setup."""
-        try:
-            candidates = await self.m8_scan()
-            selected = select_m8_imports(candidates, self._file.m8)
-            results = []
-            for cand in selected:
-                try:
-                    results.append(await self.m8_import(cand["entry_id"]))
-                except Exception as err:  # noqa: BLE001 — one bad entry
-                    # (claim conflict, unreadable storage) never blocks the
-                    # rest; auto-import is best effort by decision 1.
-                    _LOGGER.warning(
-                        "M8 auto-import skipped %s: %s",
-                        cand.get("title"), err)
-            return results
-        except Exception:  # noqa: BLE001 — setup must never die on the bridge
-            _LOGGER.warning("M8 auto-import failed", exc_info=True)
-            return []
-
-    async def m8_import(self, rc_entry_id: str, *, group_name: str | None = None) -> dict:
-        """Import one rollup-causal entry (FORCE: explicit user action
-        overrides imported/dismissed markers; install updates in place)."""
-        data = await self._read_rc_rules(rc_entry_id)
-        if data is None:
-            raise M8Error(
-                f"rollup-causal rules storage for {rc_entry_id} is unreadable"
-            )
-        rules_raw = data.get("rules") or []
-        thresholds_raw = data.get("thresholds") or []
-        builtin_entities = self._rc_builtin_entities(rc_entry_id)
-        result = normalize_m8(
-            rules_raw, thresholds_raw,
-            builtin_entities=builtin_entities,
-            group_name=group_name or f"M8：{self._rc_title(rc_entry_id)}",
-        )
-        result = self._adopt_rc_thresholds(rc_entry_id, result)
-        # Exclusivity pre-check BEFORE any mutation: the normalized group
-        # must not claim a drive target another group already owns. The
-        # group's own id (re-import updates in place) never conflicts with
-        # itself.
-        src = result.groups[0] if result.groups else None
-        if src is not None and src.rules:
-            prior = ((self._file.m8 or {}).get("imported") or {}).get(
-                rc_entry_id) or {}
-            gid = str(prior.get("group_id") or "") or src.id
-            others = [
-                gs for g, gs in self._file.groups.items() if g != gid
-            ]
-            conflicts = find_save_conflicts(
-                {"group_id": gid, "rules": list(src.rules)}, others)
-            if conflicts:
-                names = {g: gs.name for g, gs in self._file.groups.items()}
-                names[gid] = src.name
-                raise ClaimConflictError(
-                    format_claim_conflicts(conflicts, names))
-        gs = install_m8_import(self._file, rc_entry_id, result, time.time())
-        self._after_structure_change()
-        return {
-            "rc_entry_id": rc_entry_id,
-            "group_id": gs.group_id,
-            "rules": len(gs.rules),
-            "thresholds": len(result.thresholds),
-            "warnings": list(result.warnings),
-        }
-
-    async def _read_rc_rules(self, rc_entry_id: str):
-        store = Store(
-            self._hass, RC_RULES_STORAGE_VERSION,
-            f"{RC_RULES_KEY_PREFIX}{rc_entry_id}",
-        )
-        try:
-            data = await store.async_load()
-        except Exception:
-            _LOGGER.warning(
-                "Could not read rollup-causal rules storage for %s",
-                rc_entry_id, exc_info=True,
-            )
-            return None
-        return data if isinstance(data, dict) else None
-
-    def _rc_builtin_entities(self, rc_entry_id: str) -> dict:
-        """builtin:<key> → this instance's rollup-causal number entity for
-        each of the six verdict threshold keys (registry unique-id lookup)."""
-        registry = er.async_get(self._hass)
-        out: dict = {}
-        for key in RC_THRESHOLD_KEYS:
-            uid = uuid5(
-                NAMESPACE_URL, f"{RC_DOMAIN}:threshold:{rc_entry_id}:{key}"
-            ).hex
-            entity_id = registry.async_get_entity_id("number", RC_DOMAIN, uid)
-            if entity_id:
-                out[key] = entity_id
-        return out
-
-    def _adopt_rc_thresholds(self, rc_entry_id: str, result: M8Import) -> M8Import:
-        """Point each imported M8 threshold at rollup-causal's OWN number
-        entity when the registry confirms it — imported rules then read the
-        live rc value, and the engine creates no duplicate surface."""
-        registry = er.async_get(self._hass)
-        adopted = []
-        for item in result.thresholds:
-            uid = uuid5(
-                NAMESPACE_URL,
-                f"{RC_DOMAIN}:rule_threshold:{rc_entry_id}:{item.id}",
-            ).hex
-            entity_id = registry.async_get_entity_id("number", RC_DOMAIN, uid)
-            if entity_id:
-                item = dataclasses.replace(item, entity_id=entity_id)
-            adopted.append(item)
-        return dataclasses.replace(result, thresholds=tuple(adopted))
-
-    def _rc_title(self, rc_entry_id: str) -> str:
-        for rc_entry in self._hass.config_entries.async_entries(RC_DOMAIN):
-            if rc_entry.entry_id == rc_entry_id:
-                return rc_entry.title
-        return rc_entry_id
 
     def _is_adopted(self, item) -> bool:
         """True when the item's entity belongs to rollup-causal (a non-engine
