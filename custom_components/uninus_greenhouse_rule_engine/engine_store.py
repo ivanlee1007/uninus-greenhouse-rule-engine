@@ -457,7 +457,7 @@ def _record_identity(record: dict) -> str:
 
 
 def append_record(records: list, record: dict,
-                  *, window: float = RECORD_AGGREGATE_WINDOW_SECONDS) -> None:
+                  *, window: float = RECORD_AGGREGATE_WINDOW_SECONDS) -> dict:
     """Append one hit record (oldest first) and trim to the ring cap.
 
     Aggregation: when the newest record with the same content identity is
@@ -466,6 +466,16 @@ def append_record(records: list, record: dict,
     the first (newest) identity match decides — an older match is
     unreachable (the gap only grows). ``repeat_count`` is written only
     above 1; ``_parse_records`` passes it through untouched.
+
+    Returns the entry that now lives in the ring buffer: the existing
+    entry when aggregated (repeat_count already bumped), else the record
+    just appended. Callers that mutate the record afterwards — the
+    executor replacing action entries with live dispatch results — MUST
+    mutate the returned entry. Mutating the input after aggregation would
+    land on an orphan no buffer holds: v0.7.2 fixed exactly that, a
+    record-only fire (D5 off) followed within the window by a dispatched
+    fire of identical content folded into the old entry while the
+    dispatch result vanished from the audit trail.
     """
     ident = _record_identity(record)
     for existing in reversed(records):
@@ -474,11 +484,12 @@ def append_record(records: list, record: dict,
         gap = float(record.get("ts", 0)) - float(existing.get("ts", 0))
         if 0 <= gap <= window:
             existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
-            return
+            return existing
         break
     records.append(record)
     if len(records) > MAX_ENGINE_RECORDS:
         del records[: len(records) - MAX_ENGINE_RECORDS]
+    return record
 
 
 # --------------------------------------------------------------------------

@@ -364,6 +364,32 @@ class TestRecordAggregation(unittest.TestCase):
         append_record(recs, self._rec(1045.0, rule_id="r2"))
         self.assertEqual(len(recs), 4)
 
+    def test_returns_effective_entry_on_aggregation(self):
+        # v0.7.2: callers must mutate the RETURNED entry — a record-only
+        # fire (D5 off) followed by a dispatched fire of identical content
+        # folds into the old entry; the dispatch result has to land on the
+        # buffer entry, not on an orphaned object.
+        recs = []
+        first = self._rec(1000.0)
+        out1 = append_record(recs, first)
+        self.assertIs(out1, first)
+        second = self._rec(1015.0)  # identical content identity
+        out2 = append_record(recs, second)
+        self.assertIs(out2, first)
+        self.assertIsNot(out2, second)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(first["repeat_count"], 2)
+        first["actions"] = [{"kind": "cover_close", "target": "c.x",
+                             "status": "executed"}]
+        self.assertEqual(recs[0]["actions"][0]["status"], "executed")
+
+    def test_returns_new_record_on_append(self):
+        recs = []
+        rec = self._rec(1000.0, rule_id="r9")
+        out = append_record(recs, rec)
+        self.assertIs(out, rec)
+        self.assertIs(recs[-1], rec)
+
     def test_fired_count_and_display_names_excluded_from_identity(self):
         recs = []
         append_record(recs, self._rec(1000.0, fired_count=3, group="舊名", rule="舊規則"))

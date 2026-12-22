@@ -497,12 +497,17 @@ class RuleRuntime:
         """
         row = self._file.runtime.get(hit.rule.id) or {}
         record = build_record(group, hit, now, row)
-        append_record(self._file.records, record)
+        # v0.7.2: append_record returns the entry that now lives in the
+        # ring buffer — the existing one when this fire aggregated into an
+        # identical recent record. The dispatch task mutates the RETURNED
+        # entry; handing it the (possibly orphaned) input would lose live
+        # dispatch results from the audit trail.
+        stored = append_record(self._file.records, record)
         self._hass.bus.async_fire(
             EVENT_RULE_FIRED, {"entry_id": self._entry.entry_id, **record}
         )
         if hit.actionable:
-            self._executor.schedule_hit(group, hit, record, now)
+            self._executor.schedule_hit(group, hit, stored, now)
 
     def _record_suppressed(self, group, hit, now: float) -> None:
         """A cooldown-blocked hit that WOULD have had a side effect → audit
