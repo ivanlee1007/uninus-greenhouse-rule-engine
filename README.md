@@ -2,7 +2,7 @@
 
 UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rule_engine` ＋ Lovelace 規則編輯卡片 `uninus-greenhouse-rule-engine-card`。
 
-> 狀態：**規劃階段**。規畫建議與實做計畫詳見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)；尚未實作。
+> 狀態：**M0–M5 完成**（整合 v0.3.0-rc6／卡片 v0.3.0；M4-C 遮陰暫緩、各專案切換候使用者核準）。使用手冊見 [docs/MANUAL.zh-hant.md](docs/MANUAL.zh-hant.md)；規畫建議與實做計畫見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
 
 ## 目標
 
@@ -27,14 +27,14 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 
 ## 里程碑
 
-| M | 內容 | 驗收 |
-|---|---|---|
-| M0 | 腳手＋純引擎核心（條件樹／band／edge／duration／動作／群組／驗證／序列化）＋單元測試 | 測試全綠、純模組無 HA 依賴 |
-| M1 | runtime＋讀路徑＋**M8 規則正規化匯入** | 測試機 dry-run＋live 命中驗證、零殘留；M8 規則出現在編輯器 |
-| M2 | 驅動＋安全（D5、cover/switch/fan/service/event 動作、有序序列、最大運轉、回授驗證、共用需求輸出） | 測試機 fixture 驅動驗證 |
-| M3 | 規則編輯卡片（新 repo `uninus-greenhouse-rule-engine-card`） | harness＋測試機 live check |
-| M4 | 四專案搬移（遮陰／補水／風扇／水質 parity） | 每個模式重現來源專案語義 |
-| M5 | 文件＋promotion 路徑（測試機匯出→正式站匯入） | 文件掃描 CLEAN |
+| M | 內容 | 驗收 | 狀態 |
+|---|---|---|---|
+| M0 | 腳手＋純引擎核心（條件樹／band／edge／duration／動作／群組／驗證／序列化）＋單元測試 | 測試全綠、純模組無 HA 依賴 | ✓ |
+| M1 | runtime＋讀路徑＋**M8 規則正規化匯入** | 測試機 dry-run＋live 命中驗證、零殘留；M8 規則出現在編輯器 | ✓（M8 匯入功能其後已退休——見決策 1） |
+| M2 | 驅動＋安全（D5、cover/switch/fan/service/event 動作、有序序列、最大運轉、回授驗證、共用需求輸出） | 測試機 fixture 驅動驗證 | ✓ |
+| M3 | 規則編輯卡片（新 repo `uninus-greenhouse-rule-engine-card`） | harness＋測試機 live check | ✓（卡片 v0.3.0） |
+| M4 | 四專案搬移（遮陰／補水／風扇／水質 parity） | 每個模式重現來源專案語義 | A✓ B✓ D✓（15/15）；C 暫緩 |
+| M5 | 文件＋promotion 路徑（匯出→匯入） | 文件掃描 CLEAN | ✓（[手冊](docs/MANUAL.zh-hant.md)＋截圖；匯出→匯入 cross-entry 驗證通過；正式站匯入候合法窗口） |
 
 細節見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
 
