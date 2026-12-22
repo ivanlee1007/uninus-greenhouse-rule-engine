@@ -1,8 +1,9 @@
 """WebSocket commands for the rule-engine card and tooling (admin-only).
 
 The companion card drives the whole engine surface through these: groups
-list/save/delete/flags, dry-run test, thresholds list/save/set-value,
-records, export/import, and the shared-demand surface (list/rearm).
+list/save/delete/flags, entity groups list/save/delete, dry-run test,
+thresholds list/save/set-value, records, export/import, and the
+shared-demand surface (list/rearm).
 
 Every mutation is atomic: validate the whole payload FIRST, mutate the
 storage file second, persist third (the rc rules_ws contract — one bad rule
@@ -22,7 +23,9 @@ from .const import DOMAIN
 from .runtime import (
     AdoptedThresholdError,
     ClaimConflictError,
+    EntityGroupInUseError,
     RuleRuntime,
+    UnknownEntityGroupError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +82,9 @@ async def ws_group_save(hass: HomeAssistant, connection, msg) -> None:
     except ClaimConflictError as err:
         _send_error(connection, msg["id"], "claim_conflict", str(err))
         return
+    except UnknownEntityGroupError as err:
+        _send_error(connection, msg["id"], "unknown_entity_group", str(err))
+        return
     except ValueError as err:
         _send_error(connection, msg["id"], "invalid_group", str(err))
         return
@@ -104,6 +110,82 @@ async def ws_group_delete(hass: HomeAssistant, connection, msg) -> None:
         _send_error(
             connection, msg["id"], "not_found",
             f"Unknown group {msg['group_id']}",
+        )
+        return
+    connection.send_result(msg["id"], {"deleted": msg["group_id"]})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/entity_groups_list",
+     vol.Required("entry_id"): str}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_entity_groups_list(hass: HomeAssistant, connection, msg) -> None:
+    """Stored entity groups (decision ★1 admin surface) — the card's
+    Entity 群組 tab list."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(
+        msg["id"], {"entity_groups": runtime.entity_groups_payload()})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/entity_group_save",
+        vol.Required("entry_id"): str,
+        vol.Optional("id", default=""): str,
+        vol.Required("name"): str,
+        vol.Required("members"): [str],
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_entity_group_save(hass: HomeAssistant, connection, msg) -> None:
+    """Validate + upsert one entity group (atomic; empty id → new)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        row = runtime.save_entity_group({
+            "id": msg.get("id") or "",
+            "name": msg["name"],
+            "members": msg["members"],
+        })
+    except ValueError as err:
+        _send_error(connection, msg["id"], "invalid_group", str(err))
+        return
+    connection.send_result(msg["id"], {"entity_group": row})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/entity_group_delete",
+        vol.Required("entry_id"): str,
+        vol.Required("group_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_entity_group_delete(hass: HomeAssistant, connection, msg) -> None:
+    """Delete one entity group — REFUSED while any rule action still
+    references it (decision ★2)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        deleted = runtime.delete_entity_group(msg["group_id"])
+    except EntityGroupInUseError as err:
+        _send_error(connection, msg["id"], "group_in_use", str(err))
+        return
+    if not deleted:
+        _send_error(
+            connection, msg["id"], "not_found",
+            f"Unknown entity group {msg['group_id']}",
         )
         return
     connection.send_result(msg["id"], {"deleted": msg["group_id"]})
@@ -324,6 +406,9 @@ async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
         result = runtime.import_payload(msg["payload"], mode=msg.get("mode", "replace"))
     except ClaimConflictError as err:
         _send_error(connection, msg["id"], "claim_conflict", str(err))
+        return
+    except UnknownEntityGroupError as err:
+        _send_error(connection, msg["id"], "unknown_entity_group", str(err))
         return
     except ValueError as err:
         _send_error(connection, msg["id"], "invalid_payload", str(err))
