@@ -1,7 +1,7 @@
 # UNiNUS 溫室規則引擎 使用手冊
 
-> 版本：整合 v0.3.0-rc6／卡片 v0.3.0｜2026-12-22｜繁體中文
-> 里程碑 M0–M5 完成（M4-C 遮陰暫緩；各來源專案切換候使用者核準）。
+> 版本：整合 v0.4.0／卡片 v0.5.1｜2026-12-22｜繁體中文
+> 里程碑 M0–M5＋Entity 群組完成（M4-C 遮陰暫緩；各來源專案切換候使用者核準）。
 
 ---
 
@@ -94,6 +94,7 @@ UNiNUS 溫室規則引擎由兩部分組成：
 ### 4.5 獨佔（exclusivity）
 
 - 一個驅動目標 entity 只能被**一個群組**聲明（驗證擋下衝突，claim_conflict）。
+- **Entity 群組的成員逐個被聲明**（v0.4.0）：action 聲明群組時，每個成員各別被該群組佔用——任一成員被其他群組佔用即擋下儲存（見 §7.4）。
 - **例外**：`shared_demand_on`（共用需求）可跨群組聲明同一目標（M4-D 豁免）——聚合語義下多群組共同驅動一個輸出。
 - 注意：獨佔閘**不豁免停用群組**——停用群組的聲明仍有效（可隨時重新啟用）。
 
@@ -101,13 +102,14 @@ UNiNUS 溫室規則引擎由兩部分組成：
 
 - 種類：cover（open/close/stop/set_position）、switch/fan/outlet（turn_on/off/toggle）、service（任何 HA 服務＋資料佔位符）、event（自訂 bus 事件）、`device_turn_on/off`（測試代理）、`shared_demand_on`（共用需求成員）。
 - 序列：動作依序執行；每步可選 `delay_after`＋`on_failure` stop/continue；每步結果（executed/failed/skipped）都記錄——是 dispatch 結果、不是意圖。
+- 動作目標可為單一 entity 或**實體群組**（具名成員群組，v0.4.0）：選群組時引擎展開逐成員驅動——見 §7。
 - 資料佔位符：`{sensor}` `{value}` `{current}` `{threshold}` `{unit}` `{direction}` `{state}` `{rule}` `{group}` `{time}`。
 
 ---
 
 ## 5. 卡片畫面
 
-卡片為管理式（entry 選擇在卡片上），五個頁籤：
+卡片為管理式（entry 選擇在卡片上），六個頁籤：總覽｜規則鏈｜門檻值｜實體群組｜紀錄｜說明。
 
 ### 5.1 總覽
 
@@ -127,15 +129,21 @@ UNiNUS 溫室規則引擎由兩部分組成：
 
 ![門檻值頁](manual-assets/m5-04-thresholds.png)
 
-### 5.4 紀錄
+### 5.4 實體群組
+
+具名成員群組管理：別名｜成員數｜成員 pills｜引用規則｜操作；內聯編輯（multi-picker 選成員）、空群組 ⚠ 徽章、刪除保衛（被引用時顯示引用清單）。語義見 §7。
+
+![實體群組頁（深色）](manual-assets/eg-01-egroups-dark.png)
+
+### 5.5 紀錄
 
 稽核環形緩衝：每次 fire 的規則、條件快照、動作結果（executed/failed）、cutoff、抑制記錄。
 
 ![紀錄頁](manual-assets/m5-05-records.png)
 
-### 5.5 說明
+### 5.6 說明
 
-語義摘要（雙軌、D5、auto_master、episode 鎖存、duration/cooldown、最大運轉、回授驗證、獨佔、門檻、佔位符、稽核、儲存）＋**範本**（一鍵產生規則骨架）＋**匯出／匯入**面板。
+語義摘要（雙軌、D5、auto_master、episode 鎖存、duration/cooldown、最大運轉、回授驗證、獨佔、實體群組、門檻、佔位符、稽核、儲存）＋**範本**（一鍵產生規則骨架）＋**匯出／匯入**面板。
 
 ![說明頁](manual-assets/m5-06-about.png)
 
@@ -155,7 +163,50 @@ UNiNUS 溫室規則引擎由兩部分組成：
 
 ---
 
-## 7. 安全層
+## 7. Entity 群組（v0.4.0+）
+
+**實體群組**是具名的成員清單（例如「全部上捲揚」＝七片捲揚 entity）。action 選群組而非單一目標時，引擎**展開後逐成員驅動**——需要 7 筆 action 的規則剩 1 筆，增減成員只改群組定義。
+
+### 7.1 群組定義
+
+- 管理面：卡片「實體群組」分頁——別名｜成員數｜成員 pills｜引用規則｜操作。
+- 內聯編輯：名稱＋multi-picker 選成員（✓ toggle、「新增所選（N）」、手動輸入加入所選）＋✕ 移除。
+- 群組 id 由卡片自動產生（小寫英數字／底線、≤64 字元）；名稱可重複（id 唯一）。
+- **空群組合法**：執行時記「has no members」跳過、不驅動任何 entity——卡片顯示 ⚠ 空徽章警告（不阻擋儲存）。
+
+### 7.2 action 選群組
+
+- 驅動類動作的目標欄有「實體｜群組」切換（**互斥**：切換時清除另一端欄位）。
+- 群組模式顯示群組 pill（▦＋別名＋成員數徽章＋前 3 成員預覽）；點擊開啟群組 picker（可依別名／id 搜尋）。
+- 非驅動類動作（服務／事件）不支援群組；`shared_demand_on`（共用需求）**明確拒絕群組**——其 OR 聚合語義的目標是聚合體、不是成員。
+
+### 7.3 執行語意
+
+- **一個 action 一個 step**：群組不拆成多步；紀錄 detail 顯示「entity group『別名』n/N」，`members[]` 陣列附逐成員結果（附加式——舊紀錄 schema 相容）。
+- **逐成員順序回授**：每個成員依序驅動並等待回授（等價於 N 個獨立動作，對馬達電力分支友善）；**全部成員回授達標才算確認**——任一未確認，群組判定即 unconfirmed（「絕不聲稱未觀察到的停止」）。
+- **on_failure 為群組層級**：stop＝首個成員失敗後其餘成員跳過；continue＝全部嘗試（v1 無逐成員覆寫）。
+- **delay_after 整組完成後只套一次**（不是逐成員）。
+- **最大運轉逐成員截止**：每個成員各有獨立 run marker 與 cutoff 記錄——互斥、追蹤、安全語義與單一目標一致。
+
+### 7.4 互斥（逐成員）
+
+One-target-one-group 在**成員層級**成立：群組 action 的每個成員各別被該群組聲明——任一成員已被其他群組佔用即擋下儲存（claim_conflict，點名兩組）。總覽查詢亦顯示「經群組」參照（感測器為某群組成員且規則以該群組驅動時）。
+
+### 7.5 刪除保衛
+
+被規則 action 引用的群組**無法刪除**——引擎回傳 group_in_use＋引用清單（群組名／規則名）；卡片管理面亦先行擋下（顯示引用清單）。要刪除：先移除引用、再刪群組。**刪除不會清除引用**（防誤傷）。
+
+### 7.6 匯出／匯入
+
+匯出**一律帶完整 entity_groups section**；匯入**依 id merge** 並驗證 action 引用（被引用的群組必須存在於 merge 後的集合）。跨實例搬移經簽名驗證。
+
+![action 選群組：實體｜群組切換＋群組 pill（淺色）](manual-assets/eg-02-action-group-light.png)
+
+> **實機 field battery**（2026-12-22，`.223`，拋棄式 entry＋捲揚模擬 fixture、零殘留拆除）：11 項綠——存檔／list roundtrip 與跨真實重啟持久、觸發→成員 3/3 executed＋逐成員回授 confirmed＋群組 confirmed、未確認路徑（executed＋unconfirmed→群組 unconfirmed）、逐成員互斥、未知引用拒絕、刪除保衛＋引用清單、dry-run 純度、逐成員 cutoff（獨立記錄＋無重複切）、跨 entry 匯出／匯入簽名一致、空群組跳過、拆除零殘留。★ 決策表與記錄格式見 repo `docs/plans/2026-12-22-entity-groups.md`。
+
+---
+
+## 8. 安全層
 
 | 機制 | 語義 |
 |---|---|
@@ -165,15 +216,17 @@ UNiNUS 溫室規則引擎由兩部分組成：
 | 最大運轉截止（max-runtime） | 目標持續 ON 超過 N 秒且條件仍成立 → 強制停止／反向＋fault 記錄＋告警 |
 | 回授驗證 | 驅動後等待目標狀態回報；15 秒窗口內未確認 → 記錄 `on_unconfirmed`/`off_unconfirmed`，**永不聲稱已停止** |
 | 動作狀態記錄 | 每步 executed/failed/skipped 都進環形緩衝（dispatch 結果、不是意圖） |
+| Entity 群組 | 成員逐個被聲明（one-target-one-group 在成員層級成立）；群組層級 on_failure；逐成員 cutoff marker；空群組誠實跳過 |
 | 原子寫入 | 所有變更先驗證後寫入；匯入先驗證格式／版本／獨佔，再原子替換 |
 
 ---
 
-## 8. 匯出／匯入
+## 9. 匯出／匯入
 
 - **匯出**：卡片「匯出／匯入」面板→「匯出 JSON」，或 WS `engine_export`。信封含 format/version/exported_at/source_entry/groups/thresholds。
 - **匯入**：**整份替換（replace-only）**——伺服器端先驗證格式／版本／獨佔，再原子替換。
 - **跨實例 entity 衛生**：匯入時，綁定只在本 instance registry 確認屬本引擎自有 entity 時保留；他 instance 的綁定會清除並重新 reconcile（目標實例的自有 entity 由引擎重建）。
+- **Entity 群組**：匯出一律帶完整 entity_groups section；匯入依 id merge 並驗證 action 引用（見 §7.6）。
 
 ![匯出／匯入面板](manual-assets/m5-07-export.png)
 
@@ -181,7 +234,7 @@ UNiNUS 溫室規則引擎由兩部分組成：
 
 ---
 
-## 9. 搬移 parity（M4）
+## 10. 搬移 parity（M4）
 
 四個來源專案的實際控制邏輯已搬上引擎並通過 parity 驗證（fixture 實機、含邊界逐條核對）：
 
@@ -196,7 +249,7 @@ UNiNUS 溫室規則引擎由兩部分組成：
 
 ---
 
-## 10. 常見問題
+## 11. 常見問題
 
 **Q：規則命中了但設備沒動？**
 檢查：D5 是否開？群組 auto_master 是否 manual？目標是否被其他群組獨佔？條件是否含 unavailable 讀值（fail-closed）？紀錄頁看動作狀態（executed/failed/skipped）。
@@ -213,12 +266,15 @@ UNiNUS 溫室規則引擎由兩部分組成：
 **Q：保存群組時被拒（claim_conflict）？**
 驅動目標已被其他群組聲明（**停用群組也算**）。到規則鏈頁調整目標或移除舊聲明；shared_demand_on 目標可跨群組。
 
+**Q：實體群組是空的會怎樣？**
+執行時記「has no members」跳過、不驅動任何 entity（卡片顯示 ⚠ 空徽章、不阻擋儲存）。空群組合法——可先建群組、之後再補成員。
+
 **Q：卡片沒顯示最新變更？**
 卡片資源有 cache-buster；硬重載（Ctrl+Shift+R）或確認版本徽章。
 
 ---
 
-## 11. 里程碑狀態
+## 12. 里程碑狀態
 
 | M | 內容 | 狀態 |
 |---|---|---|
@@ -228,5 +284,6 @@ UNiNUS 溫室規則引擎由兩部分組成：
 | M3 | 規則編輯卡片 | ✓（卡片 v0.3.0） |
 | M4 | 四專案搬移 parity | A✓ B✓ D✓；C 暫緩 |
 | M5 | 文件＋promotion 路徑 | ✓（本手冊；匯出→匯入已驗證；M8 取捨＝退休） |
+| Entity 群組 | action 端具名成員群組：v0.4.0 後端（儲存／plan 展開／逐成員互斥、追蹤、回授、cutoff）＋v0.5.x 卡片（實體群組分頁／實體群組切換／multi-picker） | ✓（`.223` battery 11 項綠＋雙主題視覺驗證；整合 v0.4.0／卡片 v0.5.1） |
 
-版本線：整合 v0.3.0-rc6（prerelease）／卡片 v0.3.0（stable）。穩定版發布候核準。
+版本線：整合 v0.4.0（stable）／卡片 v0.5.1（stable）。農場機升級候使用者決定。

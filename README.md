@@ -2,7 +2,7 @@
 
 UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rule_engine` ＋ Lovelace 規則編輯卡片 `uninus-greenhouse-rule-engine-card`。
 
-> 狀態：**M0–M5 完成**（整合 v0.3.0-rc6／卡片 v0.3.0；M4-C 遮陰暫緩、各專案切換候使用者核準）。使用手冊見 [docs/MANUAL.zh-hant.md](docs/MANUAL.zh-hant.md)；規畫建議與實做計畫見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
+> 狀態：**M0–M5＋Entity 群組完成**（整合 v0.4.0／卡片 v0.5.1；M4-C 遮陰暫緩、各專案切換候使用者核準）。使用手冊見 [docs/MANUAL.zh-hant.md](docs/MANUAL.zh-hant.md)；規畫建議與實做計畫見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
 
 ## 目標
 
@@ -35,6 +35,7 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 | M3 | 規則編輯卡片（新 repo `uninus-greenhouse-rule-engine-card`） | harness＋測試機 live check | ✓（卡片 v0.3.0） |
 | M4 | 四專案搬移（遮陰／補水／風扇／水質 parity） | 每個模式重現來源專案語義 | A✓ B✓ D✓（15/15）；C 暫緩 |
 | M5 | 文件＋promotion 路徑（匯出→匯入） | 文件掃描 CLEAN | ✓（[手冊](docs/MANUAL.zh-hant.md)＋截圖；匯出→匯入 cross-entry 驗證通過；正式站匯入候合法窗口） |
+| Entity 群組 | action 端具名成員群組：v0.4.0 後端（儲存 section／plan 展開／逐成員互斥、追蹤、回授、cutoff）＋v0.5.x 卡片（實體群組分頁／實體群組切換／multi-picker） | `.223` battery 11 項綠＋雙主題視覺驗證 | ✓（整合 v0.4.0／卡片 v0.5.1） |
 
 細節見 [docs/PLAN.zh-hant.md](docs/PLAN.zh-hant.md)。
 

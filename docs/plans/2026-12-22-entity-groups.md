@@ -16,13 +16,13 @@
 
 1. **失敗政策**：群組層級統一 `on_failure`（stop＝第一個成員失敗即停發剩餘成員；continue＝全部發完）。已發出的服務無法收回。
 2. **反饋確認**：全部成員達標才算 confirmed（任一成員 unconfirmed → 整組 unconfirmed；紀錄逐成員顯示）。
-3. **管理面**：新分頁「Entity 群組」。
+3. **管理面**：新分頁「實體群組」（user 2026-12-22  重新命名；原名「Entity 群組」）。
 4. **範圍**：v1 只做 action 端群組（條件端不動）。
 5. **UI 用詞**：「群組」。
 
 ## Frozen decisions（★ 需使用者核可後才動工）
 
-- ★1 **命名共存**：新分頁標題「Entity 群組」；內文短稱「群組」（規則鏈的「規則群組」不動）。action 目標切換 labelled「entity／群組」，在 action 上下文無歧義。
+- ★1 **命名共存**：新分頁標題「實體群組」（user 2026-12-22 自「Entity 群組」重新命名）；內文短稱「群組」（規則鏈的「規則群組」不動）。action 目標切換 labelled「實體／群組」，在 action 上下文無歧義。後端 API／儲存鍵（`entity_groups`、`group_id`）維持英文不變。
 - ★2 **刪除保衛**：群組被任何規則 action 引用時，`entity_group_delete` 拒絶（錯誤碼 `group_in_use`＋引用清單）；不做「刪除並清引用」。
 - ★3 **紀錄 schema 附加式**：群組 step 的 step_result 新增 `members: [{target, status, detail, feedback}]` 鍵；舊版卡片忽略不影響。step status 列舉不變（executed／failed／skipped）：全成員 ok→executed；有失敗→failed（detail 帶 n/N 與逐成員結果）。
 - ★4 **反饋時序**：逐成員順序 await（沿用現有 `_await_feedback` 機制）——舆今天 7 筆 action 的實際時序等價（每步等反饋再下一步），對馬達電力分支較友善；總時限最壞 N×15s（與今日多 action 規則相同）。
@@ -61,11 +61,11 @@
 
 卡片 `uninus-greenhouse-rule-engine-card/src/`：`engine-model.js`（純層：normalizeCardConfig／entityCandidates／fmtHit／fmtActionStatus／groupsReferencingSensor／validateStaged／parseClaimConflict…）、`engine-card.js`（分頁、`_bind` 事件委派、儲存批次 thresholds_save＋group_delete＋group_save、picker `ep-*`、`_entLabel` resolver）。
 
-**家族長期教訓（實作時逐條對照）**：WS schema 嚴禁用 `vol.Boolean`（false→true 翻轉 bug）用 plain `bool`；WS schema 欄位名严禁→嚴禁用 `id`／`type`（與 HA WS envelope 鍵碰撞——前端以數字計數器覆寫 envelope id，`vol.Optional("id"): str` 必定驗證失敗；用 `group_id`，rc3 實機證明）；純模塊被 HA shell 可達時必頇用 family try／except 雙 import 型態；`_bind` 內嚴禁同步呼叫 `_render()`／`_markDirty()`（递歸冻结）；picker 彈層 CSS 嚴禁用 `.rc` 前綴（彈層挂在 shadowRoot）；互動態顏色嚴禁硬編碼深色系（v0.4.2 淺色主題教訓）；UI 變更必頇雙主題截圖＋vision 驗證；`.222` _production 嚴禁觸碰；`.223` 不可驅動真實 cover（用 input_boolean fixture）；episode latch（field 測試要 cycle 過門檻才會重新 fire）；`.223` 核心時鐘約落後 10 分（信 `get_states` 不信 wall-clock）；public repo 不得出現 production IP／token／農場 entity 名（本計畫與文件皆不引用農場機截圖內容）。
+**家族長期教訓（實作時逐條對照）**：WS schema 嚴禁用 `vol.Boolean`（false→true 翻轉 bug）用 plain `bool`；WS schema 欄位名嚴禁用 `id`／`type`（與 HA WS envelope 鍵碰撞——前端以數字計數器覆寫 envelope id，`vol.Optional("id"): str` 必定驗證失敗；用 `group_id`，rc3 實機證明）；純模塊被 HA shell 可達時必須用 family try／except 雙 import 型態；`_bind` 內嚴禁同步呼叫 `_render()`／`_markDirty()`（遞歸凍結）；picker 彈層 CSS 嚴禁用 `.rc` 前綴（彈層掛在 shadowRoot）；互動態顏色嚴禁硬編碼深色系（v0.4.2 淺色主題教訓）；UI 變更必須雙主題截圖＋vision 驗證；`.222` production 嚴禁觸碰；`.223` 不可驅動真實 cover（用 input_boolean fixture）；episode latch（field 測試要 cycle 過門檻才會重新 fire）；`.223` 核心時鐘約落後 10 分（信 `get_states` 不信 wall-clock）；public repo 不得出現 production IP／token／農場 entity 名（本計畫與文件皆不引用農場機截圖內容）。
 
 ---
 
-## Wire contract（冻结）
+## Wire contract（凍結）
 
 **儲存（EngineFile v3）**：
 
@@ -462,7 +462,7 @@ def test_run_markers_per_target():
 
 **Files:** Modify `engine_ws.py`（沿用 L112-141 `ws_group_set` 範式）
 
-**內容：** `entity_groups_list`／`entity_group_save`／`entity_group_delete`（schema 見 Wire contract）。**Pitfall：members 用 `vol.Required("members"): [str]`；严禁 vol.Boolean（本批無 bool 欄位，但 group_set 範式帶的是 plain bool——照抄）。** 錯誤碼：`invalid_group`／`group_in_use`（message 帶引用清單）／`not_found`／`entry_not_found`。group_save 路徑的 `unknown_entity_group` 也在此層映射（ValueError 分支）。
+**內容：** `entity_groups_list`／`entity_group_save`／`entity_group_delete`（schema 見 Wire contract）。**Pitfall：members 用 `vol.Required("members"): [str]`；嚴禁 vol.Boolean（本批無 bool 欄位，但 group_set 範式帶的是 plain bool——照抄）。** 錯誤碼：`invalid_group`／`group_in_use`（message 帶引用清單）／`not_found`／`entry_not_found`。group_save 路徑的 `unknown_entity_group` 也在此層映射（ValueError 分支）。
 
 **Commit**：`feat(ws): entity_groups_list／entity_group_save／entity_group_delete`
 
@@ -532,11 +532,11 @@ def test_run_markers_per_target():
 5. `fmtActionStatus` 擴展：step_result.members → 「群組『X』n/N；cover.a ✓／cover.b ✗(detail)」式摘要；feedback 聚合顯示。
 6. `parseGroupInUseConflict(msg)`（parseClaimConflict 同型）。
 
-### Task D2：「Entity 群組」分頁
+### Task D2：「實體群組」分頁
 
 **Files:** `src/engine-card.js`
 
-分頁位置：總覽｜規則鏈｜門檻值｜**Entity 群組**｜紀錄｜說明。Design-A 密集表格：別名｜成員數｜成員 pills（friendly name＋tooltip id＋✕ 移除僅編輯態）｜引用規則（計數＋名稱，hover title 全清單）｜操作（編輯／刪除）。＋新增群組 → 內聯編輯列（name input＋「＋選取成員」multi-picker 入口＋已選 members pill 清單＋儲存／取消）。刪除被引用 → 顯示引擎 group_in_use 訊息（引用清單）。空群組 → 警告徽章（★6）。**pitfall：`_bind` 內嚴禁同步 `_render()`；彈層 CSS 不帶 `.rc` 前綴；互動態颜色 theme-adaptive。**
+分頁位置：總覽｜規則鏈｜門檻值｜**實體群組**｜紀錄｜說明。Design-A 密集表格：別名｜成員數｜成員 pills（friendly name＋tooltip id＋✕ 移除僅編輯態）｜引用規則（計數＋名稱，hover title 全清單）｜操作（編輯／刪除）。＋新增群組 → 內聯編輯列（name input＋「＋選取成員」multi-picker 入口＋已選 members pill 清單＋儲存／取消）。刪除被引用 → 顯示引擎 group_in_use 訊息（引用清單）。空群組 → 警告徽章（★6）。**pitfall：`_bind` 內嚴禁同步 `_render()`；彈層 CSS 不帶 `.rc` 前綴；互動態颜色 theme-adaptive。**
 
 ### Task D3：picker multi-select 模式
 
@@ -544,11 +544,11 @@ def test_run_markers_per_target():
 
 `multi:true`：列 toggle（✓ 核記）、所選集合隨彈窗 session、footer 主鈕「新增所選（N）」、手動輸入 footer 保留（加入所選而非直接選定）、chips／最近使用／分組全復用。選定後回呼陣列。單選模式行為不變（向後相容）。
 
-### Task D4：action 目標 entity／群組切換
+### Task D4：action 目標 實體／群組切換
 
 **Files:** `src/engine-card.js`（action 編輯列）
 
-目標控制加區段切換「entity｜群組」（★1 用詞）；entity 模式＝現有 pill＋picker；群組模式＝群組 pill（圖示＋別名＋成員數徽章）開群組 picker（復用 ep 彈窗：列＝別名＋成員數＋前 3 成員預覽＋狀態；單選）。on_failure／delay_after 欄位不變（on_failure 即群組層級，決策 1）。切換時清互斥欄位（target↔group）。
+目標控制加區段切換「實體｜群組」（★1 用詞，user 2026-12-22 重新命名）；entity 模式＝現有 pill＋picker；群組模式＝群組 pill（圖示＋別名＋成員數徽章）開群組 picker（復用 ep 彈窗：列＝別名＋成員數＋前 3 成員預覽＋狀態；單選）。on_failure／delay_after 欄位不變（on_failure 即群組層級，決策 1）。切換時清互斥欄位（target↔group）。
 
 ### Task D5：儲存流程＋錯誤通知
 
@@ -576,7 +576,7 @@ Marketplace（卡片 repo `1505869271`）WS install v0.5.0 → resource cache-bu
 
 ### Task E2：雙主題視覺驗證（standing requirement #6）
 
-CDP emulate `colorScheme: light` 舆 `dark` 各一輪：開群組分頁、開 multi-picker、開 action 群組 pill、開選取窗 → 截圖 → `vision_analyze` 逐項核對（深色彈層／chips 計數／分組標題／雙行列／徽章／頁腳／hover 態可辨）。**任一主題不可辨 → 修到過為止；严禁只靠 DOM／行為斷言回報成功（v0.4.0／v0.4.2 教訓）。**
+CDP emulate `colorScheme: light` 舆 `dark` 各一輪：開群組分頁、開 multi-picker、開 action 群組 pill、開選取窗 → 截圖 → `vision_analyze` 逐項核對（深色彈層／chips 計數／分組標題／雙行列／徽章／頁腳／hover 態可辨）。**任一主題不可辨 → 修到過為止；嚴禁只靠 DOM／行為斷言回報成功（v0.4.0／v0.4.2 教訓）。**
 
 ---
 
