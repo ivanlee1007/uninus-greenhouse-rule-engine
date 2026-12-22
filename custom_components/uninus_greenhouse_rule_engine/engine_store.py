@@ -147,6 +147,35 @@ def _normalize_runtime_row(raw: Any) -> dict | None:
     fired_episode = raw.get("fired_episode")
     if isinstance(fired_episode, bool):
         row["fired_episode"] = fired_episode
+    # Max-runtime run markers (M2-B design intent: "restart keeps
+    # elapsed") — these used to be dropped silently on reload. Legacy
+    # single-marker keys AND the per-member ``on_members`` shape
+    # (entity groups, decision ★10). Lenient per-field coercion; junk
+    # markers are dropped, never raise.
+    on_since = _coerce_float(raw.get("on_since"))
+    if on_since is not None:
+        row["on_since"] = on_since
+    on_target = raw.get("on_target")
+    if isinstance(on_target, str) and on_target:
+        row["on_target"] = on_target
+    on_kind = raw.get("on_kind")
+    if isinstance(on_kind, str) and on_kind:
+        row["on_kind"] = on_kind
+    members_raw = raw.get("on_members")
+    if isinstance(members_raw, dict):
+        members: dict = {}
+        for target, mrow in members_raw.items():
+            if not isinstance(target, str) or not target:
+                continue
+            if not isinstance(mrow, dict):
+                continue
+            ms = _coerce_float(mrow.get("on_since"))
+            mk = mrow.get("on_kind")
+            if ms is None or not isinstance(mk, str) or not mk:
+                continue
+            members[target] = {"on_since": ms, "on_kind": mk}
+        if members:
+            row["on_members"] = members
     return row
 
 

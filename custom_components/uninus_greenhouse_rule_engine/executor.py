@@ -401,6 +401,23 @@ def feedback_check(*, expected, observed, elapsed, timeout) -> dict:
     return {"status": "pending", "observed": observed}
 
 
+def feedback_aggregate(verdicts) -> str:
+    """Group-level feedback verdict (decision ★2 — ALL members must
+    confirm). ``verdicts``: per-member terminal statuses from the
+    shell's feedback waits (``confirmed`` / ``pending`` / ``unconfirmed``).
+    Any unconfirmed → ``unconfirmed`` (the only negative terminal); all
+    confirmed → ``confirmed``; otherwise ``pending``. Empty → ``""``
+    (nothing was awaited — e.g. an empty group drives no member)."""
+    vs = [str(v) for v in verdicts if v]
+    if not vs:
+        return ""
+    if all(v == "confirmed" for v in vs):
+        return "confirmed"
+    if any(v == "unconfirmed" for v in vs):
+        return "unconfirmed"
+    return "pending"
+
+
 # --------------------------------------------------------------------------
 # Cross-group exclusivity (fan-style single ownership, plan §4.6)
 # --------------------------------------------------------------------------
@@ -554,6 +571,75 @@ def cutoff_call_for(action):
     if action.kind in ("device_turn_on", "shared_demand_on"):
         return ("homeassistant", "turn_off", {"entity_id": action.target})
     return None
+
+
+# --------------------------------------------------------------------------
+# Per-member run markers (decision ★10) — the cutoff sweep must see every
+# tracked member of a group action, and legacy single-marker rows (on_since
+# / on_target / on_kind, persisted before entity groups) migrate into the
+# same view. Pure dict helpers over one runtime row; the shell owns I/O.
+# --------------------------------------------------------------------------
+
+def run_marker_entries(row) -> dict:
+    """{target: {"on_since": float, "on_kind": str}} view over one row.
+
+    Junk entries are dropped leniently (markers are state, not config).
+    """
+    out: dict = {}
+    members = row.get("on_members")
+    if isinstance(members, dict):
+        for target, mrow in members.items():
+            if not isinstance(target, str) or not target:
+                continue
+            if not isinstance(mrow, dict):
+                continue
+            since = mrow.get("on_since")
+            kind = mrow.get("on_kind")
+            if isinstance(since, bool) or not isinstance(since, (int, float)):
+                continue
+            if not isinstance(kind, str) or not kind:
+                continue
+            out[target] = {"on_since": float(since), "on_kind": kind}
+    target = row.get("on_target")
+    since = row.get("on_since")
+    kind = row.get("on_kind")
+    if (isinstance(target, str) and target and target not in out
+            and not isinstance(since, bool)
+            and isinstance(since, (int, float))
+            and isinstance(kind, str) and kind):
+        out[target] = {"on_since": float(since), "on_kind": kind}
+    return out
+
+
+def run_marker_set(row, target, kind, since) -> None:
+    """Record one tracked run start (per-member; group steps call this
+    per member). Writes only the new key — legacy keys stay untouched
+    for single-target rows; :func:`run_marker_entries` merges both."""
+    members = row.get("on_members")
+    if not isinstance(members, dict):
+        members = {}
+        row["on_members"] = members
+    members[str(target)] = {"on_since": float(since),
+                            "on_kind": str(kind)}
+
+
+def run_marker_clear(row, target=None) -> None:
+    """Drop one member's marker, or (``target=None``) every marker plus
+    the legacy single-marker keys."""
+    if target is None:
+        row.pop("on_members", None)
+        for key in ("on_since", "on_target", "on_kind"):
+            row.pop(key, None)
+        return
+    target = str(target)
+    members = row.get("on_members")
+    if isinstance(members, dict) and target in members:
+        members.pop(target, None)
+        if not members:
+            row.pop("on_members", None)
+    if row.get("on_target") == target:
+        for key in ("on_since", "on_target", "on_kind"):
+            row.pop(key, None)
 
 
 # --------------------------------------------------------------------------

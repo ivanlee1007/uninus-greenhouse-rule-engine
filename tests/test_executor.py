@@ -741,5 +741,90 @@ class TestExclusivityGroups(unittest.TestCase):
         self.assertEqual(claims, {})
 
 
+class TestFeedbackAggregate(unittest.TestCase):
+    """Decision ★2: a group's feedback verdict is confirmed only when
+    EVERY member confirmed (the shell awaits per member, sequentially)."""
+
+    def test_all_confirmed(self):
+        self.assertEqual(
+            executor.feedback_aggregate(["confirmed", "confirmed"]),
+            "confirmed")
+
+    def test_any_unconfirmed_is_unconfirmed(self):
+        self.assertEqual(
+            executor.feedback_aggregate(["confirmed", "unconfirmed"]),
+            "unconfirmed")
+        self.assertEqual(
+            executor.feedback_aggregate(["unconfirmed", "unconfirmed"]),
+            "unconfirmed")
+
+    def test_pending_when_mixed_without_unconfirmed(self):
+        self.assertEqual(
+            executor.feedback_aggregate(["confirmed", "pending"]),
+            "pending")
+
+    def test_empty_is_blank(self):
+        self.assertEqual(executor.feedback_aggregate([]), "")
+
+    def test_falsy_entries_ignored(self):
+        self.assertEqual(
+            executor.feedback_aggregate(["confirmed", None, ""]),
+            "confirmed")
+
+
+class TestRunMarkers(unittest.TestCase):
+    """Per-member run markers (decision ★10): the cutoff sweep must see
+    every tracked member, and legacy single-marker rows (persisted
+    before entity groups) migrate into the same view."""
+
+    def test_legacy_row_migrates_into_view(self):
+        row = {"on_since": 100.0, "on_target": "cover.a",
+               "on_kind": "cover_open"}
+        self.assertEqual(
+            executor.run_marker_entries(row),
+            {"cover.a": {"on_since": 100.0, "on_kind": "cover_open"}})
+
+    def test_per_member_set_and_view(self):
+        row = {}
+        executor.run_marker_set(row, "cover.a", "cover_open", 100.0)
+        executor.run_marker_set(row, "cover.b", "cover_open", 101.0)
+        entries = executor.run_marker_entries(row)
+        self.assertEqual(sorted(entries), ["cover.a", "cover.b"])
+        self.assertEqual(entries["cover.a"]["on_kind"], "cover_open")
+        self.assertEqual(entries["cover.b"]["on_since"], 101.0)
+
+    def test_mixed_legacy_and_members_view(self):
+        row = {"on_since": 99.0, "on_target": "switch.fan",
+               "on_kind": "device_turn_on",
+               "on_members": {"cover.a": {"on_since": 100.0,
+                                           "on_kind": "cover_open"}}}
+        entries = executor.run_marker_entries(row)
+        self.assertEqual(sorted(entries), ["cover.a", "switch.fan"])
+
+    def test_clear_one_member(self):
+        row = {"on_members": {
+            "cover.a": {"on_since": 1.0, "on_kind": "cover_open"},
+            "cover.b": {"on_since": 2.0, "on_kind": "cover_open"}}}
+        executor.run_marker_clear(row, "cover.a")
+        self.assertEqual(sorted(row["on_members"]), ["cover.b"])
+        executor.run_marker_clear(row, "cover.b")
+        self.assertNotIn("on_members", row)
+
+    def test_clear_all_includes_legacy_keys(self):
+        row = {"on_since": 1.0, "on_target": "cover.a",
+               "on_kind": "cover_open",
+               "on_members": {"cover.a": {"on_since": 1.0,
+                                           "on_kind": "cover_open"}}}
+        executor.run_marker_clear(row)
+        self.assertEqual(row, {})
+
+    def test_garbage_members_dropped_in_view(self):
+        row = {"on_members": {
+            "cover.a": "junk",
+            "cover.b": {"on_since": "x", "on_kind": "cover_open"},
+            7: {"on_since": 1.0, "on_kind": "cover_open"}}}
+        self.assertEqual(executor.run_marker_entries(row), {})
+
+
 if __name__ == "__main__":
     unittest.main()

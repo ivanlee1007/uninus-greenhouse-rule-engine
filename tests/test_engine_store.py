@@ -274,5 +274,39 @@ class TestEntityGroups(unittest.TestCase):
         self.assertIsInstance(json.loads(blob)["entity_groups"]["g1"]["members"], list)
 
 
+class TestRunMarkerPersistence(unittest.TestCase):
+    """Run markers must survive a core restart (M2-B design intent:
+    "restart keeps elapsed"). ``_normalize_runtime_row`` used to drop
+    them silently — fixed together with the per-member ``on_members``
+    shape (decision ★10)."""
+
+    def test_marker_keys_survive_round_trip(self):
+        row = new_runtime_entry()
+        row["fired_count"] = 3
+        row["on_since"] = 100.0
+        row["on_target"] = "cover.a"
+        row["on_kind"] = "cover_open"
+        row["on_members"] = {"cover.b": {"on_since": 101.0,
+                                         "on_kind": "cover_open"}}
+        ef = EngineFile(runtime={"r1": row})
+        back = parse_file(serialize_file(ef))
+        self.assertEqual(back.runtime["r1"], row)
+
+    def test_junk_markers_dropped_leniently(self):
+        ef = parse_file({"runtime": {"r1": {
+            "on_since": "x", "on_target": 7, "on_kind": None,
+            "on_members": {"cover.a": "junk",
+                           5: {"on_since": 1.0, "on_kind": "cover_open"},
+                           "cover.b": {"on_since": 2.0,
+                                       "on_kind": "cover_open"}}}}})
+        row = ef.runtime["r1"]
+        self.assertNotIn("on_since", row)
+        self.assertNotIn("on_target", row)
+        self.assertNotIn("on_kind", row)
+        self.assertEqual(row.get("on_members", {}),
+                         {"cover.b": {"on_since": 2.0,
+                                      "on_kind": "cover_open"}})
+
+
 if __name__ == "__main__":
     unittest.main()
