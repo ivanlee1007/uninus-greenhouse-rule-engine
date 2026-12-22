@@ -151,6 +151,7 @@ class RuleRuntime:
         self._entry_data.setdefault("fault_entities", {})
         self._entry_data.setdefault("threshold_entities", {})
         self._entry_data.setdefault("auto_master_entities", {})
+        self._entry_data.setdefault("demand_entities", {})
         # M2 executor shell — dispatch/feedback/cutoffs; every decision
         # lives in the pure executor core, this is the thin HA side.
         self._executor = EntryExecutor(self)
@@ -891,6 +892,15 @@ class RuleRuntime:
             t.id: t.id for t in self._file.thresholds
             if t.exported and not self._is_adopted(t)
         }
+        # --- shared-demand sensors (one per demanded target; live aggregate
+        #     state for states-only consumers — WS demands_list stays the
+        #     management surface)
+        desired_demands = {target: target for target in demand_members(self.groups)}
+        added += self._reconcile_map(
+            self._entry_data["demand_entities"], desired_demands,
+            lambda target: self._make_demand_sensor(target),
+            self._entry_data.get("demand_add_entities"), "demand entity",
+        )
         added += self._reconcile_map(
             self._entry_data["threshold_entities"], desired_thr,
             lambda tid: self._make_threshold_number(tid),
@@ -959,6 +969,10 @@ class RuleRuntime:
     def _make_fault_sensor(self, group_id: str):
         from .binary_sensor import GroupFaultSensor
         return GroupFaultSensor(self._entry, self, group_id)
+
+    def _make_demand_sensor(self, target: str):
+        from .sensor import DemandSensor
+        return DemandSensor(self._entry, self, target)
 
     def _make_auto_master_switch(self, group_id: str):
         from .switch import GroupAutoMasterSwitch

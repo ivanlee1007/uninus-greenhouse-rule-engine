@@ -36,6 +36,7 @@ async def async_setup_entry(
     # Register the add callbacks the runtime's rebuild drives.
     entry_data["rule_add_entities"] = async_add_entities
     entry_data["group_add_entities"] = async_add_entities
+    entry_data["demand_add_entities"] = async_add_entities
     # The entry-level feed sensor is static (one per entry, never rebuilt —
     # remove+add of its stable unique_id in one tick raced the registry).
     feed = EngineFeedSensor(entry, runtime)
@@ -183,3 +184,49 @@ class EngineFeedSensor(SensorEntity):
             "actuation_enabled": self._runtime.actuation_enabled,
             "semantics": self._runtime.semantics,
         }
+
+
+class DemandSensor(SensorEntity):
+    """Live shared-demand aggregate for one target (M2-E, states-only view).
+
+    State: ``on`` / ``off`` (``demand_on``). Attributes carry the full
+    ``demands_payload`` row — member holds, armed/gated flags — so
+    states-only consumers (the rollup-causal card) can display the
+    aggregate without a WS call. ``should_poll`` keeps it honest between
+    evaluation passes.
+    """
+
+    _attr_should_poll = True
+    _attr_icon = "mdi:share-variant"
+    _attr_has_entity_name = False
+
+    def __init__(self, entry: ConfigEntry, runtime: RuleRuntime, target: str) -> None:
+        from .executor import demand_unique_id
+
+        self._entry = entry
+        self._runtime = runtime
+        self._target = target
+        self._attr_unique_id = demand_unique_id(entry.entry_id, target)
+        self._attr_name = f"{target} 共用需求"
+
+    def _row(self):
+        for row in self._runtime.demands_payload():
+            if row.get("target") == self._target:
+                return row
+        return None
+
+    @property
+    def native_value(self) -> str:
+        row = self._row()
+        if row is None:
+            return NO_RECORD
+        return "on" if row.get("demand_on") else "off"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        row = self._row()
+        if row is None:
+            return {"target": self._target}
+        attrs = dict(row)
+        attrs["actuation_enabled"] = self._runtime.actuation_enabled
+        return attrs

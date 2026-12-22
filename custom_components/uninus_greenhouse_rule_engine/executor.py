@@ -214,6 +214,12 @@ def shared_demand_tick(member_hits, state, *, owner_present=True) -> dict:
 # Shared-demand wiring decisions (M2-E — the shell maps these to calls)
 # --------------------------------------------------------------------------
 
+def demand_unique_id(entry_id: str, target: str) -> str:
+    """Stable identity for one demand-target sensor (uuid5, HA-free)."""
+    from uuid import NAMESPACE_URL, uuid5
+    return uuid5(NAMESPACE_URL, f"uninus_greenhouse_rule_engine:demand:{entry_id}:{target}").hex
+
+
 def demand_members(groups) -> dict:
     """target entity → [(group_id, rule_id)] for every ``shared_demand_on``
     action across the given groups.

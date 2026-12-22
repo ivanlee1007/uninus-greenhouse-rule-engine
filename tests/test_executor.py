@@ -584,5 +584,14 @@ class TestSaveConflicts(unittest.TestCase):
         self.assertIn("beta", msg)
 
 
+class TestDemandUniqueId(unittest.TestCase):
+    def test_stable_and_distinct(self):
+        a = executor.demand_unique_id("entry-1", "cover.x")
+        self.assertEqual(a, executor.demand_unique_id("entry-1", "cover.x"))
+        self.assertNotEqual(a, executor.demand_unique_id("entry-2", "cover.x"))
+        self.assertNotEqual(a, executor.demand_unique_id("entry-1", "cover.y"))
+        self.assertEqual(len(a), 32)
+
+
 if __name__ == "__main__":
     unittest.main()
