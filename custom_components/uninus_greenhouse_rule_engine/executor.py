@@ -405,9 +405,26 @@ def feedback_check(*, expected, observed, elapsed, timeout) -> dict:
 # Cross-group exclusivity (fan-style single ownership, plan §4.6)
 # --------------------------------------------------------------------------
 
-def target_claims(groups) -> dict:
+def _entity_group_members(eg) -> tuple:
+    """Member ids from a stored row (dict) or a validated EntityGroup."""
+    if eg is None:
+        return ()
+    if isinstance(eg, dict):
+        return tuple(str(m) for m in (eg.get("members") or []))
+    return tuple(str(m) for m in (getattr(eg, "members", None) or ()))
+
+
+def target_claims(groups, entity_groups=None) -> dict:
     """entity_id → [(group_id, rule_id, action_kind)] for every actuation
     target declared across the given groups.
+
+    Entity-group actions (``action.group``) contribute EVERY member as a
+    claim of the referencing rule group (decision ★2 sibling: the
+    one-target-one-group gate holds per member — two rule groups can
+    never claim the same physical entity through different group
+    references). An unresolvable group id contributes nothing here; the
+    runtime save path rejects unknown references BEFORE claims are
+    collected, so that branch is purely defensive.
 
     Accepts GroupState objects, plain dicts, Rule objects or raw rule
     dicts (``validate_rule`` passes Rule instances through). Malformed
@@ -429,7 +446,14 @@ def target_claims(groups) -> dict:
             except (ValueError, TypeError):
                 continue
             for action in rule.actions:
-                if action.kind in ACTUATION_KINDS and action.target:
+                if action.kind not in ACTUATION_KINDS:
+                    continue
+                if action.group:
+                    for member in _entity_group_members(
+                            (entity_groups or {}).get(action.group)):
+                        claims.setdefault(member, []).append(
+                            (group_id, rule.id, action.kind))
+                elif action.target:
                     claims.setdefault(action.target, []).append(
                         (group_id, rule.id, action.kind))
     return claims
@@ -545,7 +569,8 @@ def _group_gid(gs) -> str:
         getattr(gs, "group_id", "") or getattr(gs, "id", "") or "")
 
 
-def find_save_conflicts(incoming, existing_groups) -> list:
+def find_save_conflicts(incoming, existing_groups,
+                        entity_groups=None) -> list:
     """Cross-group exclusivity check for ONE incoming group.
 
     ``incoming`` is anything :func:`target_claims` understands — a
@@ -553,17 +578,21 @@ def find_save_conflicts(incoming, existing_groups) -> list:
     probe. The incoming group's own id is skipped: an upsert never
     conflicts with itself, and same-group duplicates are resolved by the
     control lane's first-match firewall. shared_demand targets are exempt
-    (multi-group by design — M2-E aggregation / M4-D irrigation). Returns
-    the conflict list (empty = save allowed).
+    (multi-group by design — M2-E aggregation / M4-D irrigation). Group
+    actions claim per member (``entity_groups`` maps group id → stored
+    row), so a member-level collision across groups is caught here too.
+    Returns the conflict list (empty = save allowed).
     """
-    incoming_claims = _exclusive_claims(target_claims([incoming]))
+    incoming_claims = _exclusive_claims(
+        target_claims([incoming], entity_groups))
     incoming_gid = _group_gid(incoming)
     conflicts = []
     for gs in existing_groups or []:
         gid = _group_gid(gs)
         if gid == incoming_gid:
             continue
-        other_claims = _exclusive_claims(target_claims([gs]))
+        other_claims = _exclusive_claims(
+            target_claims([gs], entity_groups))
         for entity in sorted(set(incoming_claims) & set(other_claims)):
             conflicts.append({
                 "entity": entity,

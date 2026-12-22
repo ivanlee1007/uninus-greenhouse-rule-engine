@@ -667,5 +667,79 @@ class TestDispatchGroupPlan(unittest.TestCase):
         self.assertEqual(plan[0]["target"], "cover.a")
 
 
+class TestExclusivityGroups(unittest.TestCase):
+    """Decision ★2 sibling: the one-target-one-group gate holds PER
+    MEMBER — a group action claims every member entity for its rule
+    group, so two rule groups can never fight over the same physical
+    entity through different group references."""
+
+    EGS = {"g1": {"id": "g1", "name": "全部上捲揚",
+                  "members": ["cover.a", "cover.b"]}}
+
+    def _group(self, gid, *rules):
+        return {"group_id": gid, "rules": list(rules)}
+
+    def _rule(self, rid, actions):
+        return validate_rule({
+            "id": rid, "name": rid,
+            "conditions": {"logic": "all", "children": [COND]},
+            "actions": actions})
+
+    def test_group_action_claims_every_member(self):
+        r = self._rule("r1", [{"kind": "cover_close", "group": "g1"}])
+        claims = executor.target_claims(
+            [self._group("gx1", r)], entity_groups=self.EGS)
+        self.assertEqual(sorted(claims), ["cover.a", "cover.b"])
+        self.assertEqual(claims["cover.a"], [("gx1", "r1", "cover_close")])
+
+    def test_group_member_cross_group_conflict(self):
+        r1 = self._rule("r1", [{"kind": "cover_close", "group": "g1"}])
+        r2 = self._rule("r2", [{"kind": "cover_open", "target": "cover.a"}])
+        claims = executor.target_claims(
+            [self._group("gx1", r1), self._group("gx2", r2)],
+            entity_groups=self.EGS)
+        conflicts = executor.find_claim_conflicts(claims)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["entity"], "cover.a")
+
+    def test_same_group_group_plus_direct_no_conflict(self):
+        r1 = self._rule("r1", [{"kind": "cover_close", "group": "g1"},
+                               {"kind": "cover_open", "target": "cover.a"}])
+        claims = executor.target_claims(
+            [self._group("gx1", r1)], entity_groups=self.EGS)
+        self.assertEqual(executor.find_claim_conflicts(claims), [])
+
+    def test_unknown_group_contributes_no_claims(self):
+        # Defensive only — the runtime save path rejects unknown group
+        # references BEFORE claims are collected.
+        r = self._rule("r1", [{"kind": "cover_close", "group": "nope"}])
+        claims = executor.target_claims(
+            [self._group("gx1", r)], entity_groups=self.EGS)
+        self.assertEqual(claims, {})
+
+    def test_find_save_conflicts_via_group_member(self):
+        incoming = self._group(
+            "gx1", self._rule("r1", [{"kind": "cover_close", "group": "g1"}]))
+        existing = [self._group(
+            "gx2", self._rule("r2", [{"kind": "cover_open",
+                                      "target": "cover.a"}]))]
+        conflicts = executor.find_save_conflicts(
+            incoming, existing, entity_groups=self.EGS)
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["entity"], "cover.a")
+        # Disjoint member sets stay clean.
+        existing2 = [self._group(
+            "gx2", self._rule("r2", [{"kind": "cover_open",
+                                      "target": "cover.z"}]))]
+        self.assertEqual(
+            executor.find_save_conflicts(incoming, existing2,
+                                         entity_groups=self.EGS), [])
+
+    def test_legacy_call_without_entity_groups_unchanged(self):
+        r = self._rule("r1", [{"kind": "cover_close", "group": "g1"}])
+        claims = executor.target_claims([self._group("gx1", r)])
+        self.assertEqual(claims, {})
+
+
 if __name__ == "__main__":
     unittest.main()
