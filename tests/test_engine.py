@@ -634,6 +634,187 @@ class TestFirePolicy(unittest.TestCase):
                               "fired_episode": False})
 
 
+class TestPerTargetFirewall(unittest.TestCase):
+    """v0.7.0 per-target control firewall — disjoint drive targets all win
+    and fire in the same pass; overlapping targets still resolve
+    first-match (no conflicting command pair can fire)."""
+
+    EG = {
+        "eg1": {"id": "eg1", "name": "一區", "members": ["cover.a", "cover.b"]},
+        "eg2": {"id": "eg2", "name": "三區", "members": ["cover.c"]},
+    }
+
+    def _ctrl(self, rid, target="", group="", cooldown=0, **kw):
+        action = {"kind": "cover_close"}
+        if group:
+            action["group"] = group
+        else:
+            action["target"] = target
+        return mk_rule(id=rid, cooldown=cooldown,
+                       conditions=grp_raw(
+                           cond_raw(sensor="sensor.t", op="lt", value=20.0)),
+                       actions=[action], **kw)
+
+    def test_disjoint_targets_both_actionable_and_fire(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", target="cover.a"),
+            self._ctrl("r2", target="cover.c"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True)
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertEqual([h.rule.id for h in controls], ["r1", "r2"])
+        self.assertTrue(all(h.actionable for h in controls))
+        self.assertFalse(any(h.shadowed for h in controls))
+        rt: dict = {}
+        fires = apply_fire_policy(ev, rt, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r1", "r2"])
+
+    def test_same_target_second_still_shadowed(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", target="cover.a"),
+            self._ctrl("r2", target="cover.a"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True)
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertTrue(controls[0].actionable)
+        self.assertTrue(controls[1].shadowed)
+        self.assertFalse(controls[1].actionable)
+        rt: dict = {}
+        fires = apply_fire_policy(ev, rt, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r1"])
+
+    def test_entity_group_overlap_shadows(self):
+        eg = {"eg1": {"id": "eg1", "name": "1", "members": ["cover.a", "cover.b"]},
+              "eg2": {"id": "eg2", "name": "2", "members": ["cover.b", "cover.c"]}}
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="eg1"),
+            self._ctrl("r2", group="eg2"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups=eg)
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertFalse(controls[0].shadowed)
+        self.assertTrue(controls[1].shadowed)   # cover.b overlap
+
+    def test_entity_group_disjoint_both_fire(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="eg1"),
+            self._ctrl("r2", group="eg2"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups=self.EG)
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertTrue(all(h.actionable and not h.shadowed for h in controls))
+        rt: dict = {}
+        fires = apply_fire_policy(ev, rt, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r1", "r2"])
+
+    def test_group_member_vs_direct_target_overlap(self):
+        # eg1 claims {cover.a, cover.b}; r2 on cover.b overlaps, r3 on
+        # cover.c is disjoint and still wins.
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="eg1"),
+            self._ctrl("r2", target="cover.b"),
+            self._ctrl("r3", target="cover.c"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups=self.EG)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r1"].shadowed)
+        self.assertTrue(by_id["r2"].shadowed)
+        self.assertFalse(by_id["r3"].shadowed)
+
+    def test_partial_overlap_shadows_whole_later_rule(self):
+        # A rule is shadowed as a unit when ANY of its targets overlaps —
+        # the later rule never partially drives.
+        eg = {"ega": {"id": "ega", "name": "A", "members": ["cover.a"]},
+              "egb": {"id": "egb", "name": "B",
+                      "members": ["cover.a", "cover.b"]}}
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="ega"),
+            self._ctrl("r2", group="egb"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups=eg)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r1"].shadowed)
+        self.assertTrue(by_id["r2"].shadowed)
+
+    def test_dangling_group_reference_claims_id_token(self):
+        # Unresolvable group references fall back to a group:<id> token:
+        # two rules on the SAME dangling reference still overlap.
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="gone"),
+            self._ctrl("r2", group="gone"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups={})
+        controls = [h for h in ev.hits if h.lane == "control"]
+        self.assertFalse(controls[0].shadowed)
+        self.assertTrue(controls[1].shadowed)
+
+    def test_empty_entity_group_claims_nothing(self):
+        # An EXISTING group with zero members drives nothing (decision
+        # ★6 honest skip) — it claims no targets and never shadows.
+        eg = {"eg0": {"id": "eg0", "name": "empty", "members": []}}
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="eg0"),
+            self._ctrl("r2", target="cover.a"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            entity_groups=eg)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r1"].shadowed)
+        self.assertFalse(by_id["r2"].shadowed)
+
+    def test_missing_map_falls_back_to_group_id_token(self):
+        # entity_groups=None: same-id references overlap, different ids do
+        # not (documented degradation for callers without the storage map).
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", group="eg1"),
+            self._ctrl("r2", group="eg1"),
+            self._ctrl("r3", group="eg2"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r1"].shadowed)
+        self.assertTrue(by_id["r2"].shadowed)
+        self.assertFalse(by_id["r3"].shadowed)
+
+    def test_matched_but_gated_rule_still_holds_its_targets(self):
+        # Match-level claiming (old semantics preserved): r1 is in cooldown
+        # so it cannot fire, but it still shadows r2 on the same target;
+        # r3 on a disjoint target fires.
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", target="cover.a", cooldown=60),
+            self._ctrl("r2", target="cover.a"),
+            self._ctrl("r3", target="cover.c"),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True,
+                            last_fired={"r1": 990.0}, now=1000.0)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r1"].cooldown_ok)
+        self.assertFalse(by_id["r1"].actionable)
+        self.assertTrue(by_id["r2"].shadowed)
+        self.assertTrue(by_id["r3"].actionable)
+        rt: dict = {}
+        fires = apply_fire_policy(ev, rt, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r3"])
+
+    def test_judgment_lane_never_shadowed(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            self._ctrl("r1", target="cover.a"),
+            mk_rule(id="r_j", cooldown=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.t", op="lt", value=20.0)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        ev = evaluate_group(g, {"sensor.t": "18"}, {}, actuation_enabled=True)
+        by_id = {h.rule.id: h for h in ev.hits}
+        self.assertFalse(by_id["r_j"].shadowed)
+        self.assertTrue(by_id["r_j"].actionable)
+
+
 class TestEdgeDurationInvariant(unittest.TestCase):
     """Edge rules fire once per transition — a duration gate would silently
     never fire (the transition is consumed while waiting), so validation

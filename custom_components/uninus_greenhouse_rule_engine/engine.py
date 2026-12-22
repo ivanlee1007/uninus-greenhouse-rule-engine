@@ -4,11 +4,16 @@ No Home Assistant imports. Runtime wiring (subscriptions, timers, action
 execution, threshold number entities) lands in M1+; this module is the
 testable semantics core.
 
-Lane model (design §4.6, user decision 2026-12-21):
+Lane model (design §4.6, user decision 2026-12-21; per-target scope
+user decision 2026-12-23):
 - A rule with any ACTUATION_KINDS action belongs to the CONTROL lane:
-  firewall-style first-match ordered chain — the first matching control rule
-  wins; later control matches are recorded but shadowed (never actionable),
-  so no conflicting drive commands can fire.
+  firewall-style first-match ordered chain, scoped PER DRIVE TARGET
+  (v0.7.0) — within one pass a control rule is shadowed only when its
+  actuation targets (entity-group actions expand to their members)
+  overlap targets already claimed by an earlier matching control rule.
+  Rules driving disjoint entities all win and fire; conflicting drives
+  over the same entity still resolve first-match, so no conflicting
+  command pair can fire.
 - Every other rule belongs to the JUDGMENT lane: evaluate-all — every match
   is reported and actionable (subject to duration/cooldown gates).
 - ``actuation_enabled`` (entry D5) and the group ``auto_master`` gate the
@@ -27,12 +32,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 try:  # package import (runtime)
-    from .const import NO_READING
+    from .const import ACTUATION_KINDS, NO_READING
     from .rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
     )
 except ImportError:  # flat import — unit tests add the component dir
-    from const import NO_READING
+    from const import ACTUATION_KINDS, NO_READING
     from rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
     )
@@ -55,7 +60,11 @@ class RuleHit:
 
 @dataclass(frozen=True)
 class GroupEvaluation:
-    """Result of one group pass: every hit + the control-lane chain winner.
+    """Result of one group pass: every hit + the first control-lane winner.
+
+    With per-target shadowing (v0.7.0) a pass can yield several winning
+    control hits (disjoint drive targets); ``control_hit`` stays the FIRST
+    non-shadowed control hit for the informational sensors/tests.
 
     ``levels`` maps rule_id → the raw LEVEL match of every enabled rule
     (before edge transformation) — the runtime feed for bookkeeping: edge
@@ -294,18 +303,57 @@ def build_sensor_index(groups) -> dict:
 
 
 # --------------------------------------------------------------------------
+# Control-lane drive targets (per-target firewall, v0.7.0)
+# --------------------------------------------------------------------------
+
+def control_targets(rule, entity_groups=None) -> frozenset:
+    """Every drive target a control rule claims, as entity_ids.
+
+    Actuation actions contribute ``action.target``; ``action.group``
+    actions expand to the entity group's members (the same per-member
+    semantics the cross-group exclusivity gate uses). An existing group
+    with zero members claims nothing (decision ★6: it drives nothing, so
+    it conflicts with nothing). A group reference that does not resolve
+    falls back to claiming the group id itself (``group:<id>`` token) so
+    two rules pointing at the same dangling reference still overlap —
+    dangling references are structural faults flagged elsewhere, never
+    a shadowing loophole.
+    """
+    out: set = set()
+    eg_map = entity_groups or {}
+    for action in rule.actions:
+        if action.kind not in ACTUATION_KINDS:
+            continue
+        if action.group:
+            row = eg_map.get(action.group)
+            if row is None:
+                out.add(f"group:{action.group}")
+            elif isinstance(row, dict):
+                out.update(str(m) for m in (row.get("members") or ()))
+            else:
+                out.update(str(m)
+                           for m in (getattr(row, "members", None) or ()))
+        elif action.target:
+            out.add(action.target)
+    return frozenset(out)
+
+
+# --------------------------------------------------------------------------
 # Group evaluation (dual lane)
 # --------------------------------------------------------------------------
 
 def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
                    prev=None, duration_since=None, now=0.0,
-                   last_fired=None):
+                   last_fired=None, entity_groups=None):
     """One evaluation pass over a group's ordered rule chain.
 
     ``prev`` maps rule_id → last level-match (edge history); ``duration_since``
     maps rule_id → when the current uninterrupted match began; ``last_fired``
     maps rule_id → last side-effect timestamp (cooldown). All maps default to
-    empty (fresh history).
+    empty (fresh history). ``entity_groups`` maps entity-group id → stored row
+    so actuation ``group`` references expand to member entity_ids for the
+    per-target control firewall (v0.7.0); without it a group reference falls
+    back to claiming the group id itself.
     """
     prev = prev or {}
     duration_since = duration_since or {}
@@ -317,7 +365,11 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
     hits: list = []
     levels: dict = {}
     control_hit = None
-    control_taken = False
+    # Per-target firewall (v0.7.0): drive targets already claimed by an
+    # earlier MATCHED control rule in this pass. Shadowing is match-level
+    # (a matched-but-gated rule still holds its targets), same as the
+    # historical one-winner-per-group behavior for same-target pairs.
+    claimed: set = set()
 
     for rule in group.rules:
         if not rule.enabled:
@@ -341,10 +393,11 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
 
         shadowed = False
         if lane == "control":
-            if control_taken:
+            targets = control_targets(rule, entity_groups)
+            if targets & claimed:
                 shadowed = True
             else:
-                control_taken = True
+                claimed |= targets
         actionable = (
             qualified and cd_ok and not shadowed
             and (lane == "judgment"

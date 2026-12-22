@@ -74,14 +74,17 @@ def runtime_views(runtime: dict) -> tuple:
 
 def evaluate_entry(groups, states, threshold_values, runtime: dict,
                    now: float, *, actuation_enabled: bool = True,
-                   apply_fire: bool = True) -> list:
+                   apply_fire: bool = True, entity_groups=None) -> list:
     """One entry-level evaluation pass over every enabled group.
 
     ``threshold_values`` is the already-resolved id → value map (see
-    :func:`resolve_threshold_values`). Returns ``[(group, evaluation,
-    fires), ...]`` — disabled groups are skipped entirely (their rules keep
-    stale bookkeeping until re-enabled, and ``reset_group_history`` decides
-    what that means). Mutates ``runtime`` in place via the fire policy.
+    :func:`resolve_threshold_values`). ``entity_groups`` is the storage
+    entity-group id → row map forwarded to ``evaluate_group`` for the
+    per-target control firewall (v0.7.0); ``None`` keeps the group-id
+    fallback. Returns ``[(group, evaluation, fires), ...]`` — disabled
+    groups are skipped entirely (their rules keep stale bookkeeping until
+    re-enabled, and ``reset_group_history`` decides what that means).
+    Mutates ``runtime`` in place via the fire policy.
 
     ``apply_fire=False`` is the config-refresh path: bookkeeping syncs
     (prev/since) but nothing fires and no counters move — M8 parity
@@ -96,6 +99,7 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
             group, states, threshold_values,
             actuation_enabled=actuation_enabled,
             prev=prev, duration_since=since, now=now, last_fired=last,
+            entity_groups=entity_groups,
         )
         fires = apply_fire_policy(evaluation, runtime, now, fire=apply_fire)
         passes.append((group, evaluation, fires))

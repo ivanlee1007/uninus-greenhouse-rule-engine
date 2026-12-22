@@ -183,6 +183,33 @@ class TestEvaluateEntry(unittest.TestCase):
         self.assertEqual(ev.levels[rule_ids[0]], True)
         self.assertEqual(ev.levels[rule_ids[1]], False)
 
+    def test_entity_groups_forwarded_for_per_target_firewall(self):
+        # v0.7.0: evaluate_entry forwards the storage entity-group map so
+        # group actions expand to members — disjoint members both fire,
+        # a shared member shadows the later rule.
+        r1 = mk_rule(id="r1", cooldown=0,
+                     actions=[{"kind": "cover_close", "group": "eg1"}])
+        r2 = mk_rule(id="r2", cooldown=0,
+                     actions=[{"kind": "cover_close", "group": "eg2"}])
+        group = mk_group([r1, r2])
+        eg = {"eg1": {"id": "eg1", "name": "1", "members": ["cover.a"]},
+              "eg2": {"id": "eg2", "name": "2", "members": ["cover.b"]}}
+        runtime: dict = {}
+        _, ev, fires = evaluate_entry([group], {"sensor.x": "40"}, {},
+                                      runtime, 1000.0, entity_groups=eg)[0]
+        self.assertEqual([h.rule.id for h in fires], ["r1", "r2"])
+        self.assertFalse(any(h.shadowed for h in ev.hits))
+        # Same member claimed by both rules of the group → later rule
+        # shadowed (per-target firewall, not per-group).
+        eg_share = {"eg1": {"id": "eg1", "name": "1", "members": ["cover.a"]},
+                    "eg2": {"id": "eg2", "name": "2", "members": ["cover.a"]}}
+        runtime2: dict = {}
+        _, ev2, fires2 = evaluate_entry([group], {"sensor.x": "40"}, {},
+                                        runtime2, 1000.0,
+                                        entity_groups=eg_share)[0]
+        self.assertEqual([h.rule.id for h in fires2], ["r1"])
+        self.assertEqual([h.rule.id for h in ev2.hits if h.shadowed], ["r2"])
+
 
 class TestPruneAndReset(unittest.TestCase):
     def test_prune_removes_dead_rows(self):

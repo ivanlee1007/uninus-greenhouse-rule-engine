@@ -127,12 +127,15 @@ _LOGGER = logging.getLogger(__name__)
 # Shown on sensors/WS so a consumer can see the evaluation model without
 # reading the card source (M8 parity: the executor carried a semantics string).
 SEMANTICS = (
-    "dual-lane: control lane is a first-match firewall (one winner per pass, "
-    "later control matches are shadowed); judgment lane evaluates every rule; "
-    "fires are episode- and cooldown-gated; M2 dispatches action sequences "
-    "behind the D5 switch + group auto_master, verifies feedback and cuts "
-    "over-long runs (max-runtime); M2-E aggregates shared demands (OR over "
-    "member rules, gated freeze, restart disarms — never auto re-enables)"
+    "dual-lane: control lane is a first-match firewall scoped per drive "
+    "target (v0.7.0: a control rule is shadowed only when its actuation "
+    "targets — entity groups expand to members — overlap an earlier "
+    "matched rule's; disjoint targets all fire); judgment lane evaluates "
+    "every rule; fires are episode- and cooldown-gated; M2 dispatches "
+    "action sequences behind the D5 switch + group auto_master, verifies "
+    "feedback and cuts over-long runs (max-runtime); M2-E aggregates "
+    "shared demands (OR over member rules, gated freeze, restart disarms "
+    "— never auto re-enables)"
 )
 
 
@@ -448,6 +451,7 @@ class RuleRuntime:
         passes = evaluate_entry(
             groups, states, threshold_values, self._file.runtime, now,
             actuation_enabled=self.actuation_enabled, apply_fire=execute,
+            entity_groups=self._file.entity_groups,
         )
         side_effects = False
         for group, evaluation, fires in passes:
@@ -898,6 +902,7 @@ class RuleRuntime:
             actuation_enabled=self.actuation_enabled,
             prev=prev, duration_since=since, last_fired=last,
             now=time.time(),
+            entity_groups=self._file.entity_groups,
         )
         return {
             "group_id": group.id,
