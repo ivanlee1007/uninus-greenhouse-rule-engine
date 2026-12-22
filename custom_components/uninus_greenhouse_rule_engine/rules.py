@@ -369,6 +369,10 @@ def validate_action(raw) -> Action:
     group = str(raw.get("group") or "").strip()
     if kind in ACTUATION_KINDS:
         if group:
+            if kind in SHARED_DEMAND_KINDS:
+                raise ValueError(
+                    f"action {kind}: group is not supported for "
+                    "shared-demand kinds (the aggregate owns its target)")
             if target:
                 raise ValueError(
                     f"action {kind}: target and group are mutually exclusive")

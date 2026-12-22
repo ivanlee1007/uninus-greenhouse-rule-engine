@@ -648,6 +648,14 @@ class TestActionGroup(unittest.TestCase):
         a = rules.Action(kind="cover_close", group="g1")
         self.assertIs(rules.validate_action(a), a)
 
+    def test_group_rejected_for_shared_demand(self):
+        # The OR-aggregate owns its demand target — a group fan-out on a
+        # shared-demand kind would register an empty target and bypass
+        # the aggregate semantics, so validation refuses it explicitly.
+        for kind in ("shared_demand_on", "shared_demand_off"):
+            with self.assertRaises(ValueError):
+                rules.validate_action({"kind": kind, "group": "g1"})
+
 
 class TestMergeEntityGroups(unittest.TestCase):
     """Decision ★7: exports always carry the FULL entity_groups section;
