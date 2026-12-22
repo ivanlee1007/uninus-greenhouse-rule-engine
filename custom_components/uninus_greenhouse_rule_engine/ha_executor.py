@@ -38,6 +38,7 @@ from .executor import (
     check_max_runtime,
     cutoff_call_for,
     disarm_demand_state,
+    demand_drive_service,
     demand_members,
     demand_step,
     expected_feedback_state,
@@ -431,10 +432,10 @@ class EntryExecutor:
                         target, member_list, state, ev["kind"], "tracked",
                         group=group)
             return
-        service = "turn_on" if transition == "on" else "turn_off"
+        domain, service = demand_drive_service(target, transition)
         try:
             await hass.services.async_call(
-                "homeassistant", service, {"entity_id": target},
+                domain, service, {"entity_id": target},
                 blocking=True)
         except Exception as err:  # noqa: BLE001
             runtime._file.demands[target] = prev_state  # rollback → retry
@@ -484,9 +485,10 @@ class EntryExecutor:
             else:
                 reason = "no active members"
             return step_result(index, step["kind"], "tracked", reason)
+        domain, service = demand_drive_service(target, "on")
         try:
             await hass.services.async_call(
-                "homeassistant", "turn_on", {"entity_id": target},
+                domain, service, {"entity_id": target},
                 blocking=True)
         except Exception:
             if out["applied"]:

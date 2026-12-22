@@ -593,5 +593,21 @@ class TestDemandUniqueId(unittest.TestCase):
         self.assertEqual(len(a), 32)
 
 
+class TestDemandDriveService(unittest.TestCase):
+    def test_cover_targets_use_cover_domain(self):
+        self.assertEqual(
+            executor.demand_drive_service("cover.x", "on"), ("cover", "open_cover"))
+        self.assertEqual(
+            executor.demand_drive_service("cover.x", "off"), ("cover", "close_cover"))
+
+    def test_other_targets_use_homeassistant(self):
+        self.assertEqual(
+            executor.demand_drive_service("input_boolean.x", "on"),
+            ("homeassistant", "turn_on"))
+        self.assertEqual(
+            executor.demand_drive_service("switch.x", "off"),
+            ("homeassistant", "turn_off"))
+
+
 if __name__ == "__main__":
     unittest.main()

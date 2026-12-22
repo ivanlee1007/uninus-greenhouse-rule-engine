@@ -220,6 +220,17 @@ def demand_unique_id(entry_id: str, target: str) -> str:
     return uuid5(NAMESPACE_URL, f"uninus_greenhouse_rule_engine:demand:{entry_id}:{target}").hex
 
 
+def demand_drive_service(target: str, transition: str) -> tuple[str, str]:
+    """(domain, service) for a shared-demand aggregate transition.
+
+    ``homeassistant.turn_on``/``turn_off`` do not drive cover targets in
+    current core, so cover demands go through the cover domain directly.
+    """
+    if str(target or "").startswith("cover."):
+        return ("cover", "open_cover" if transition == "on" else "close_cover")
+    return ("homeassistant", "turn_on" if transition == "on" else "turn_off")
+
+
 def demand_members(groups) -> dict:
     """target entity → [(group_id, rule_id)] for every ``shared_demand_on``
     action across the given groups.
