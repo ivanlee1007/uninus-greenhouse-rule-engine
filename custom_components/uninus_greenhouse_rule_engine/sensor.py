@@ -151,11 +151,16 @@ class GroupSummarySensor(SensorEntity):
 
 
 class EngineFeedSensor(SensorEntity):
-    """Entry-level engine feed: the newest fire record + recent history.
+    """Entry-level engine feed: the newest HIT record + recent history.
 
-    State = the newest record's ``group·rule`` summary (or ``尚無記錄``).
-    Attributes carry the recent records (newest-first), the record count and
-    the D5 switch state — the fact-based activity feed for the card.
+    State = the newest non-suppressed record's ``group·rule`` summary (or
+    ``尚無記錄``). Attributes carry the recent records (newest-first,
+    cooldown-skipped audit entries EXCLUDED — they carry no actions, can
+    never match a consumer's target filter, and would crowd real hits out
+    of the window), the TOTAL record count and the D5 switch state — the
+    fact-based activity feed for the causal card. The full audit trail
+    (suppressions included) stays in the ring buffer, served to the rule
+    engine card via WS ``records_list``.
     """
 
     _attr_should_poll = True
@@ -170,7 +175,7 @@ class EngineFeedSensor(SensorEntity):
 
     @property
     def native_value(self) -> str:
-        recent = self._runtime.records_list(limit=1)
+        recent = self._runtime.records_list(limit=1, flt="hits")
         if not recent:
             return NO_RECORD
         last = recent[0]
@@ -179,7 +184,8 @@ class EngineFeedSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
-            "recent": self._runtime.records_list(limit=FEED_RECENT_LIMIT),
+            "recent": self._runtime.records_list(
+                limit=FEED_RECENT_LIMIT, flt="hits"),
             "record_count": len(self._runtime.records),
             "actuation_enabled": self._runtime.actuation_enabled,
             "semantics": self._runtime.semantics,

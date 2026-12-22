@@ -158,10 +158,15 @@ def build_dispatch_plan(rule, hit, group_name, *, now_iso,
     return steps
 
 
-def step_result(index, kind, status, detail="") -> dict:
+def step_result(index, kind, status, detail="", target="") -> dict:
     """One dispatched step's outcome record — a dispatch RESULT, not an
-    intent (M8 wrapper pattern). ``status`` ∈ executed / failed / skipped."""
-    return {"index": index, "kind": kind, "status": status, "detail": detail}
+    intent (M8 wrapper pattern). ``status`` ∈ executed / failed / skipped.
+    ``target`` is the entity the step drove ("" for target-less kinds and
+    entity-group steps — group members carry their own targets inside
+    ``members``). v0.4.2: carried on EVERY dispatch path so record
+    consumers (the causal card) can match actions to entities."""
+    return {"index": index, "kind": kind, "status": status,
+            "detail": detail, "target": target}
 
 
 # --------------------------------------------------------------------------
@@ -606,7 +611,7 @@ def group_step_outcome(index, kind, gname, member_results) -> dict:
             f"{m.get('target')}: {m.get('detail', '')}"
             for m in failed)[:300]
     outcome = {"index": index, "kind": kind, "status": status,
-               "detail": detail}
+               "detail": detail, "target": ""}
     outcome["members"] = list(member_results)
     agg = feedback_aggregate(
         [m.get("feedback") or "" for m in member_results])

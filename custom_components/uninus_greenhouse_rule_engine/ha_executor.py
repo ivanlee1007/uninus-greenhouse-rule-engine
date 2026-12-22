@@ -92,7 +92,7 @@ class EntryExecutor:
         runtime = self._runtime
         rule = hit.rule
         results = [
-            step_result(i, action.kind, "pending")
+            step_result(i, action.kind, "pending", "", action.target or "")
             for i, action in enumerate(rule.actions)
         ]
         record["actions"] = results
@@ -113,7 +113,8 @@ class EntryExecutor:
             # honest audit trail and the hit never crashes the tick.
             reason = str(err)[:200]
             for i, action in enumerate(rule.actions):
-                results[i] = step_result(i, action.kind, "failed", reason)
+                results[i] = step_result(i, action.kind, "failed", reason,
+                                         action.target or "")
             _LOGGER.error(
                 "Dispatch plan build failed for rule %s: %s",
                 rule.name, err)
@@ -123,7 +124,8 @@ class EntryExecutor:
         for step, action in zip(plan, rule.actions):
             if aborted:
                 results[step["index"]] = step_result(
-                    step["index"], step["kind"], "skipped", "sequence aborted")
+                    step["index"], step["kind"], "skipped", "sequence aborted",
+                    step.get("target") or "")
                 continue
             outcome = await self._run_step(step, action)
             results[step["index"]] = outcome
@@ -147,7 +149,8 @@ class EntryExecutor:
         try:
             if kind == "fire_event":
                 hass.bus.async_fire(step["event_type"], step["data"] or {})
-                outcome = step_result(index, kind, "executed")
+                outcome = step_result(index, kind, "executed", "",
+                                      step.get("target") or "")
             elif kind == "shared_demand_on":
                 # M2-E: the aggregate owns the target — this step registers
                 # the hit and evaluates the demand IMMEDIATELY (never a
@@ -164,7 +167,8 @@ class EntryExecutor:
                 call = service_call_for(action)
                 if call is None:
                     outcome = step_result(index, kind, "failed",
-                                          "no service mapping")
+                                          "no service mapping",
+                                          step.get("target") or "")
                 else:
                     domain, service, data = call
                     await hass.services.async_call(
@@ -180,10 +184,12 @@ class EntryExecutor:
                         )
                         detail = ("demand forced off + disarmed — "
                                   "re-arm required")
-                    outcome = step_result(index, kind, "executed", detail)
+                    outcome = step_result(index, kind, "executed", detail,
+                                          step.get("target") or "")
         except Exception as err:  # noqa: BLE001 — one bad step must not
             # kill the whole sequence; on_failure decides what happens next
-            outcome = step_result(index, kind, "failed", str(err)[:200])
+            outcome = step_result(index, kind, "failed", str(err)[:200],
+                                  step.get("target") or "")
         # Feedback verification (plan §4.4) — deterministic kinds only.
         expected = expected_feedback_state(kind)
         if outcome["status"] == "executed" and expected and step["target"]:
@@ -222,9 +228,7 @@ class EntryExecutor:
 
         def _mres(pos: int, member: str, status: str,
                   detail: str = "") -> dict:
-            r = step_result(pos, kind, status, detail)
-            r["target"] = member
-            return r
+            return step_result(pos, kind, status, detail, member)
 
         member_results: list = []
         aborted = False
@@ -429,7 +433,7 @@ class EntryExecutor:
                         "conditions": [],
                         "cutoff": verdict,
                         "actions": [step_result(
-                            0, marker["on_kind"], status, detail)],
+                            0, marker["on_kind"], status, detail, target)],
                         "fired_count": int(row.get("fired_count", 0)),
                     }
                     append_record(runtime._file.records, record)
@@ -605,7 +609,7 @@ class EntryExecutor:
                 reason = "demand already on"
             else:
                 reason = "no active members"
-            return step_result(index, step["kind"], "tracked", reason)
+            return step_result(index, step["kind"], "tracked", reason, target)
         domain, service = demand_drive_service(target, "on")
         try:
             await hass.services.async_call(
@@ -618,7 +622,7 @@ class EntryExecutor:
         active = state.get("members") or []
         return step_result(
             index, step["kind"], "executed",
-            f"demand on — members {len(active)}/{len(member_list)}")
+            f"demand on — members {len(active)}/{len(member_list)}", target)
 
     def _fire_demand_event(self, target, member_list, state, transition,
                            status, *, group=None, detail="") -> None:

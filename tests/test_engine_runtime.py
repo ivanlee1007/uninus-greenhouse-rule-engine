@@ -330,6 +330,41 @@ class TestSuppressedHits(unittest.TestCase):
         self.assertEqual([h.rule.id for h in sup], [rid])
         self.assertFalse(sup[0].cooldown_ok)
 
+    def test_fired_episode_suppression_filtered_with_runtime(self):
+        # v0.4.2 farm-flood fix: a level rule fires, the episode keeps
+        # matching, and every subsequent cooldown-blocked tick used to
+        # append a "cooldown skipped" record. With the runtime rows handed
+        # in, a hit whose episode ALREADY fired is latch-blocked regardless
+        # of cooldown → not a suppression candidate (no misattribution, no
+        # per-tick flood). The legacy no-runtime call is unchanged.
+        group = mk_group([mk_rule(cooldown=100)], gid="g1")
+        runtime: dict = {}
+        rid = group.rules[0].id
+        # fire at t=1000 → episode latches (fired_episode=True)
+        self._pass(group, {"sensor.x": "40"}, runtime, 1000.0)
+        self.assertTrue(runtime[rid]["fired_episode"])
+        # still matching at t=1010, within cooldown → cooldown-blocked hit,
+        # but the episode already fired
+        ev = self._pass(group, {"sensor.x": "40"}, runtime, 1010.0)
+        # without runtime (legacy behaviour) it is still a candidate
+        self.assertEqual([h.rule.id for h in suppressed_hits(ev)], [rid])
+        # with runtime the fired-episode latch filters it out
+        self.assertEqual(suppressed_hits(ev, runtime=runtime), [])
+
+    def test_fresh_episode_cooldown_block_qualifies_with_runtime(self):
+        # A NEW episode (previous one ended on non-match) blocked by
+        # cooldown is the legitimate suppression: cooldown is the only
+        # thing between the hit and a fire. The runtime filter keeps it.
+        group = mk_group([mk_rule(cooldown=100)], gid="g1")
+        runtime: dict = {}
+        rid = group.rules[0].id
+        self._pass(group, {"sensor.x": "40"}, runtime, 1000.0)  # fire+latch
+        self._pass(group, {"sensor.x": "0"}, runtime, 1010.0)   # episode ends
+        self.assertFalse(runtime[rid]["fired_episode"])         # re-armed
+        ev = self._pass(group, {"sensor.x": "40"}, runtime, 1020.0)
+        self.assertEqual(
+            [h.rule.id for h in suppressed_hits(ev, runtime=runtime)], [rid])
+
     def test_shadowed_and_unqualified_are_not_suppressions(self):
         # first control rule cooldown-blocked → suppression candidate;
         # the second control rule is shadowed by the firewall → never one

@@ -318,6 +318,7 @@ class RuleRuntime:
                     evaluation,
                     actuation_enabled=self.actuation_enabled,
                     auto_master=group.auto_master,
+                    runtime=self._file.runtime,
                 ):
                     self._record_suppressed(group, hit, now)
                     side_effects = True

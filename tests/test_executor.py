@@ -209,9 +209,18 @@ class TestDispatchPlan(unittest.TestCase):
 
 class TestStepResult(unittest.TestCase):
     def test_shape(self):
+        # v0.4.2: ``target`` is always present ("" for target-less kinds
+        # and entity-group steps) so record consumers can match actions
+        # to entities on every dispatch path.
         r = executor.step_result(0, "cover_open", "executed")
         self.assertEqual(r, {"index": 0, "kind": "cover_open",
-                             "status": "executed", "detail": ""})
+                             "status": "executed", "detail": "",
+                             "target": ""})
+
+    def test_target_carried(self):
+        r = executor.step_result(0, "cover_close", "executed", "",
+                                 "cover.shang_juan_yang_bei_1")
+        self.assertEqual(r["target"], "cover.shang_juan_yang_bei_1")
 
     def test_failed_with_detail(self):
         r = executor.step_result(1, "service_call", "failed", "service unknown")

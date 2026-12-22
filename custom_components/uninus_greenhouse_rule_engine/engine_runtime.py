@@ -136,7 +136,8 @@ def reset_group_history(runtime: dict, group) -> None:
 # --------------------------------------------------------------------------
 
 def suppressed_hits(evaluation, *, actuation_enabled: bool = True,
-                    auto_master: bool = True) -> list:
+                    auto_master: bool = True,
+                    runtime: dict | None = None) -> list:
     """Hits the cooldown gate blocked — candidates for audit records.
 
     A suppression is matched + qualified (duration gate passed) + not
@@ -152,6 +153,14 @@ def suppressed_hits(evaluation, *, actuation_enabled: bool = True,
     Rules without actions never suppress-log (nothing to report). The
     caller decides whether to actually record (``build_record`` with
     ``cooldown_skipped=True``).
+
+    Episode latch (v0.4.2): when ``runtime`` (rule_id → row map) is given,
+    a hit whose rule already fired for the CURRENT match episode never
+    qualifies — the latch blocks it regardless of cooldown, so a "cooldown
+    skipped" record would misattribute the blocker AND flood the ring
+    buffer (one per tick for the whole cooldown window). A FRESH episode
+    blocked by cooldown (``fired_episode`` False) still qualifies: there
+    the cooldown is the only thing standing between the hit and a fire.
     """
     out: list = []
     for hit in evaluation.hits:
@@ -159,6 +168,10 @@ def suppressed_hits(evaluation, *, actuation_enabled: bool = True,
             continue
         if not hit.rule.actions:
             continue
+        if runtime is not None:
+            row = runtime.get(hit.rule.id) or {}
+            if row.get("fired_episode"):
+                continue
         if hit.lane == "judgment" or (actuation_enabled and auto_master):
             out.append(hit)
     return out
