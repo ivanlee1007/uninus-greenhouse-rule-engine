@@ -272,17 +272,33 @@ async def ws_records_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/engine_export",
         vol.Required("entry_id"): str,
+        vol.Optional("group_ids"): [str],
+        vol.Optional("threshold_mode", default="all"): str,
+        vol.Optional("threshold_ids"): [str],
     }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_engine_export(hass: HomeAssistant, connection, msg) -> None:
-    """The whole engine (groups + thresholds) as a portable envelope."""
+    """A (possibly partial) engine export as a portable envelope.
+
+    No group_ids and threshold_mode="all" is the full export; a group
+    filter and/or a threshold mode marks the envelope partial.
+    """
     runtime = _runtime(hass, msg["entry_id"])
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
-    connection.send_result(msg["id"], runtime.export_payload())
+    try:
+        payload = runtime.export_payload(
+            group_ids=msg.get("group_ids"),
+            threshold_mode=msg.get("threshold_mode", "all"),
+            threshold_ids=msg.get("threshold_ids"),
+        )
+    except ValueError as err:
+        _send_error(connection, msg["id"], "invalid_payload", str(err))
+        return
+    connection.send_result(msg["id"], payload)
 
 
 @websocket_api.websocket_command(
@@ -290,19 +306,22 @@ async def ws_engine_export(hass: HomeAssistant, connection, msg) -> None:
         vol.Required("type"): f"{DOMAIN}/engine_import",
         vol.Required("entry_id"): str,
         vol.Required("payload"): dict,
+        vol.Optional("mode", default="replace"): str,
     }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
-    """Atomic full replacement: parse + validate BEFORE mutating anything.
-    Foreign entity bindings are cleared and re-reconciled."""
+    """Atomic import: parse + validate BEFORE mutating anything. mode
+    "replace" (default) makes the envelope the whole engine; "merge"
+    upserts by id over the current sets. Foreign entity bindings are
+    cleared and re-reconciled."""
     runtime = _runtime(hass, msg["entry_id"])
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
     try:
-        result = runtime.import_payload(msg["payload"])
+        result = runtime.import_payload(msg["payload"], mode=msg.get("mode", "replace"))
     except ClaimConflictError as err:
         _send_error(connection, msg["id"], "claim_conflict", str(err))
         return

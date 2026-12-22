@@ -536,15 +536,91 @@ def serialize_threshold(item: ThresholdItem) -> dict:
 
 
 def serialize_engine(groups, thresholds, *, exported_at=None,
-                     source_entry=None) -> dict:
+                     source_entry=None, partial=False, scope=None) -> dict:
     envelope = {"format": ENGINE_FORMAT, "version": ENGINE_VERSION}
     if exported_at is not None:
         envelope["exported_at"] = exported_at
     if source_entry is not None:
         envelope["source_entry"] = source_entry
+    if partial:
+        envelope["partial"] = True
+        if scope is not None:
+            envelope["scope"] = scope
     envelope["groups"] = [serialize_group(g) for g in groups]
     envelope["thresholds"] = [serialize_threshold(t) for t in thresholds]
     return envelope
+
+
+def _walk_conditions(node):
+    if isinstance(node, ConditionGroup):
+        for child in node.children:
+            yield from _walk_conditions(child)
+    elif isinstance(node, Condition):
+        yield node
+
+
+def referenced_threshold_ids(groups) -> set:
+    """Threshold ids referenced by any condition target in `groups`."""
+    ids = set()
+    for group in groups or []:
+        for rule in group.rules or []:
+            for cond in _walk_conditions(rule.conditions):
+                for slot in (cond.target, cond.low, cond.high):
+                    if slot is not None and getattr(slot, "threshold_id", ""):
+                        ids.add(slot.threshold_id)
+    return ids
+
+
+def select_export(groups, thresholds, group_ids=None, threshold_mode="all",
+                  threshold_ids=None) -> tuple:
+    """Pick the (groups, thresholds) an export should contain.
+
+    group_ids=None exports every group; an explicit list (possibly empty)
+    filters by id and marks the export partial. threshold_mode:
+    "all" (default, back-compat), "referenced" (only ids referenced by the
+    selected groups), "selected" (threshold_ids only), "none".
+    Returns (selected_groups, selected_thresholds, partial).
+    """
+    if threshold_mode not in ("all", "referenced", "selected", "none"):
+        raise ValueError(f"unsupported threshold_mode {threshold_mode!r}")
+    partial = group_ids is not None or threshold_mode != "all"
+    if group_ids is None:
+        selected_groups = list(groups or [])
+    else:
+        wanted = set(group_ids)
+        selected_groups = [g for g in (groups or []) if g.id in wanted]
+    if threshold_mode == "all":
+        selected_thresholds = list(thresholds or [])
+    elif threshold_mode == "none":
+        selected_thresholds = []
+    elif threshold_mode == "referenced":
+        keep = referenced_threshold_ids(selected_groups)
+        selected_thresholds = [t for t in (thresholds or []) if t.id in keep]
+    else:  # selected
+        keep = set(threshold_ids or [])
+        selected_thresholds = [t for t in (thresholds or []) if t.id in keep]
+    return selected_groups, selected_thresholds, partial
+
+
+def merge_engine(current_groups, current_thresholds,
+                 incoming_groups, incoming_thresholds) -> tuple:
+    """Upsert incoming groups/thresholds by id over the current sets.
+
+    Incoming entries replace same-id current entries in place (order
+    preserved); new ids append. Returns (groups, thresholds).
+    """
+    def _upsert(current, incoming):
+        merged = list(current or [])
+        index = {item.id: pos for pos, item in enumerate(merged)}
+        for item in incoming or []:
+            if item.id in index:
+                merged[index[item.id]] = item
+            else:
+                index[item.id] = len(merged)
+                merged.append(item)
+        return merged
+    return (_upsert(current_groups, incoming_groups),
+            _upsert(current_thresholds, incoming_thresholds))
 
 
 def parse_engine(data):

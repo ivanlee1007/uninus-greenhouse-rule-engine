@@ -18,7 +18,8 @@ import const
 import rules
 from rules import (
     Action, Condition, ConditionGroup, Rule, RuleGroup, Target, ThresholdItem,
-    parse_engine, rule_lane, serialize_engine, validate_action, validate_condition,
+    merge_engine, parse_engine, referenced_threshold_ids, rule_lane,
+    select_export, serialize_engine, validate_action, validate_condition,
     validate_engine, validate_group, validate_node, validate_rule,
     validate_target, validate_threshold,
 )
@@ -497,6 +498,76 @@ class TestSerialization(unittest.TestCase):
         env["groups"] = [{"name": "", "rules": []}]
         with self.assertRaises(ValueError):
             parse_engine(env)
+
+class TestSelectExport(unittest.TestCase):
+    def _fixture(self):
+        groups, thresholds = self._sample_groups_thresholds()
+        return groups, thresholds
+
+    def _sample_groups_thresholds(self):
+        # Reuse the envelope fixture shape: _sample lives on TestSerializeEngine.
+        return TestSerialization()._sample()
+
+    def test_full_export_is_not_partial(self):
+        groups, thresholds = self._fixture()
+        g, t, partial = select_export(groups, thresholds)
+        self.assertEqual(g, groups)
+        self.assertEqual(t, thresholds)
+        self.assertFalse(partial)
+
+    def test_group_filter(self):
+        groups, thresholds = self._fixture()
+        g, t, partial = select_export(groups, thresholds, group_ids=[groups[0].id])
+        self.assertEqual(g, [groups[0]])
+        self.assertTrue(partial)
+
+    def test_threshold_referenced_only_counts_selected_groups(self):
+        groups, thresholds = self._fixture()
+        # th_lux is referenced by the sample group; th2 is not.
+        g, t, partial = select_export(
+            groups, thresholds, threshold_mode="referenced")
+        self.assertEqual([x.id for x in t], ["th_lux"])
+        self.assertTrue(partial)
+
+    def test_threshold_none_and_selected(self):
+        groups, thresholds = self._fixture()
+        self.assertEqual(select_export(groups, thresholds, threshold_mode="none")[1], [])
+        got = select_export(groups, thresholds, threshold_mode="selected",
+                            threshold_ids=["th2"])[1]
+        self.assertEqual([x.id for x in got], ["th2"])
+
+    def test_bad_threshold_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            select_export([], [], threshold_mode="weird")
+
+    def test_partial_envelope_flagged(self):
+        groups, thresholds = self._fixture()
+        g, t, partial = select_export(groups, thresholds, group_ids=[groups[0].id])
+        env = serialize_engine(g, t, partial=partial,
+                               scope={"group_ids": [groups[0].id], "threshold_mode": "all"})
+        self.assertTrue(env["partial"])
+        self.assertEqual(env["scope"]["group_ids"], [groups[0].id])
+        # parse tolerates the extra envelope keys
+        parse_engine(env)
+
+
+class TestMergeEngine(unittest.TestCase):
+    def test_upsert_by_id_preserves_order_and_appends_new(self):
+        cur_g = [RuleGroup(id="g1", name="A", enabled=True, auto_master=True, rules=[]),
+                 RuleGroup(id="g2", name="B", enabled=True, auto_master=True, rules=[])]
+        cur_t = [ThresholdItem(id="th1", name="甲", value=1.0, min_value=0.0,
+                               max_value=10.0, step=1.0)]
+        new_g = [RuleGroup(id="g2", name="B-新", enabled=False, auto_master=False, rules=[]),
+                 RuleGroup(id="g3", name="C", enabled=True, auto_master=True, rules=[])]
+        new_t = [ThresholdItem(id="th1", name="甲-新", value=2.0, min_value=0.0,
+                               max_value=10.0, step=1.0),
+                 ThresholdItem(id="th2", name="乙", value=3.0, min_value=0.0,
+                               max_value=10.0, step=1.0)]
+        groups, thresholds = merge_engine(cur_g, cur_t, new_g, new_t)
+        self.assertEqual([g.id for g in groups], ["g1", "g2", "g3"])
+        self.assertEqual(groups[1].name, "B-新")
+        self.assertEqual([t.id for t in thresholds], ["th1", "th2"])
+        self.assertEqual(thresholds[0].value, 2.0)
 
 
 if __name__ == "__main__":

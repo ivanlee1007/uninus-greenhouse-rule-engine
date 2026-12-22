@@ -83,6 +83,8 @@ from .ha_executor import EntryExecutor
 from .rules import (
     parse_engine,
     rule_lane,
+    merge_engine,
+    select_export,
     serialize_engine,
     serialize_group,
     serialize_threshold,
@@ -634,28 +636,40 @@ class RuleRuntime:
             "levels": dict(evaluation.levels),
         }
 
-    def export_payload(self) -> dict:
-        return serialize_engine(
+    def export_payload(self, group_ids=None, threshold_mode="all",
+                       threshold_ids=None) -> dict:
+        groups, thresholds, partial = select_export(
             self.groups, self._file.thresholds,
+            group_ids=group_ids, threshold_mode=threshold_mode,
+            threshold_ids=threshold_ids)
+        scope = None
+        if partial:
+            scope = {"group_ids": group_ids, "threshold_mode": threshold_mode}
+            if threshold_mode == "selected":
+                scope["threshold_ids"] = threshold_ids
+        return serialize_engine(
+            groups, thresholds,
             exported_at=time.time(), source_entry=self._entry.title,
+            partial=partial, scope=scope,
         )
 
-    def import_payload(self, payload: dict) -> dict:
-        """Atomic replacement (WS engine_import): parse + validate the whole
+    def import_payload(self, payload: dict, mode: str = "replace") -> dict:
+        """Import an envelope atomically: parse + validate the whole
         envelope BEFORE mutating anything.
+
+        mode="replace" (default, back-compat): the imported set becomes
+        the whole engine. mode="merge": upsert by id over the current
+        sets, preserving everything the envelope does not mention.
 
         Entity-id hygiene: a binding is kept only when THIS instance's
         registry confirms it as the engine's own entity for the same
-        threshold id. Cross-instance exports and rollup-causal adoptions are
-        cleared and re-reconciled.
+        threshold id. Cross-instance exports and rollup-causal adoptions
+        are cleared and re-reconciled.
         """
+        if mode not in ("replace", "merge"):
+            raise ValueError(f"unsupported import mode {mode!r}")
         groups, thresholds = parse_engine(payload)
         validate_engine(groups, thresholds)
-        # Exclusivity gate on the whole imported set (it replaces everything).
-        conflicts = find_claim_conflicts(target_claims(groups))
-        if conflicts:
-            names = {g.id: g.name for g in groups}
-            raise ClaimConflictError(format_claim_conflicts(conflicts, names))
         registry = er.async_get(self._hass)
         cleaned = []
         for item in thresholds:
@@ -670,21 +684,37 @@ class RuleRuntime:
                 if not engine_owned:
                     item = dataclasses.replace(item, entity_id="")
             cleaned.append(item)
+        if mode == "merge":
+            final_groups, final_thresholds = merge_engine(
+                self.groups, self._file.thresholds, groups, cleaned)
+            conflicts = find_claim_conflicts(target_claims(final_groups))
+            if conflicts:
+                names = {g.id: g.name for g in final_groups}
+                raise ClaimConflictError(format_claim_conflicts(conflicts, names))
+        else:
+            # Exclusivity gate on the whole imported set (it replaces everything).
+            conflicts = find_claim_conflicts(target_claims(groups))
+            if conflicts:
+                names = {g.id: g.name for g in groups}
+                raise ClaimConflictError(format_claim_conflicts(conflicts, names))
+            final_groups, final_thresholds = groups, cleaned
         self._file.groups = {
             g.id: GroupState(
                 group_id=g.id, name=g.name, enabled=g.enabled,
                 auto_master=g.auto_master, rules=list(g.rules),
             )
-            for g in groups
+            for g in final_groups
         }
-        self._file.thresholds = cleaned
-        # Imported content is new content → every group starts with fresh
-        # episodes (stale rows would neither suppress nor fire meaningfully).
+        self._file.thresholds = final_thresholds
+        # Imported content is new content: fresh episodes for the imported
+        # groups only (a merge must not reset untouched groups' history).
         for group in groups:
             reset_group_history(self._file.runtime, group)
         self._prune_runtime()
         self._after_structure_change()
-        return {"groups": len(groups), "thresholds": len(cleaned)}
+        return {"groups": len(final_groups), "thresholds": len(final_thresholds),
+                "mode": mode, "imported_groups": len(groups),
+                "imported_thresholds": len(cleaned)}
 
     def _prune_runtime(self) -> None:
         live = {r.id for gs in self._file.groups.values() for r in gs.rules}
