@@ -485,7 +485,7 @@ class TestStoreFreezeGuard(unittest.TestCase):
     the unconditional unload flush can never overwrite good on-disk data
     with an empty/partial in-memory state again."""
 
-    def _make(self, tmpdir, load_result):
+    def _make(self, tmpdir, load_result, raise_on_load=False):
         class FakeConfig:
             def path(self, *parts):
                 p = os.path.join(tmpdir, *parts)
@@ -505,6 +505,8 @@ class TestStoreFreezeGuard(unittest.TestCase):
                 self._data = load_result
 
             async def async_load(self):
+                if raise_on_load:
+                    raise RuntimeError("simulated Store failure")
                 return self._data
 
             async def async_save(self, data):
@@ -513,12 +515,12 @@ class TestStoreFreezeGuard(unittest.TestCase):
             async def async_remove(self):
                 pass
 
-        original = engine_store.Store
-        engine_store.Store = FakeStore
+        original = engine_store._EngineFileStore
+        engine_store._EngineFileStore = FakeStore
         try:
             store = engine_store.EngineStore(FakeHass(), "eid1")
         finally:
-            engine_store.Store = original
+            engine_store._EngineFileStore = original
         return store
 
     def test_clean_load_allows_save(self):
@@ -577,3 +579,30 @@ class TestStoreFreezeGuard(unittest.TestCase):
             self.assertFalse(store.degraded)
             asyncio.run(store.async_save(ef))
             self.assertEqual(len(store._store.saved), 1)
+
+
+class TestEnvelopeNormalization(unittest.TestCase):
+    """v0.4.4: the Store subclass normalizes older envelopes (1/2) instead
+    of letting HA's default migrate hook raise on major-version mismatch —
+    the confirmed farm-loss mechanism (E2E-reproduced on .223)."""
+
+    def test_migrate_hook_returns_payload_unchanged(self):
+        data = {"version": 1, "groups": {}, "thresholds": []}
+        out = asyncio.run(
+            engine_store._EngineFileStore._async_migrate_func(None, 1, 1, data)
+        )
+        self.assertEqual(out, data)
+
+    def test_engine_store_uses_the_subclass(self):
+        import inspect
+        src = inspect.getsource(engine_store.EngineStore.__init__)
+        self.assertIn("_EngineFileStore(", src)
+
+    def test_store_raise_degrades_and_refuses_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            holder = TestStoreFreezeGuard()  # reuse the FakeHass/FakeStore builder
+            store = holder._make(tmp, None, raise_on_load=True)
+            ef = asyncio.run(store.async_load())
+            self.assertTrue(store.degraded)
+            asyncio.run(store.async_save(ef))
+            self.assertEqual(len(store._store.saved), 0)

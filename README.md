@@ -55,8 +55,13 @@ UNiNUS 溫室通用規則引擎 — Home Assistant 整合 `uninus_greenhouse_rul
 儲存檔是規則／門檻值／紀錄的唯一來源。為杜絕「一次升級或一筆壞資料→全損」
 （2026-12-22 農場機事件），載入／儲存路徑現在有五層防護：
 
-1. **版本化遷移**：`migrate_file` 逐版爬升（v1→v2→v3 明確步驟）；比程式碼
-   新的版本（降級情境）或無遷移路徑者直接拒絕——永不解析成半態。
+1. **版本化遷移**（雙層）：① **HA Store envelope**——Store 第二參數是
+   envelope 主版本；舊版檔案（envelope 1/2）與新程式碼不符時 HA 預設直接
+   raise（2026-12-22 農場機事件確證根因，.223 E2E 重現）。`_EngineFileStore`
+   覆寫 `_async_migrate_func` 直接回傳 payload，由 HA 一次性正規化為當前
+   envelope——**未來任何版號更迭必須保留此覆寫**。② **payload 內部 schema**
+   ——`migrate_file` 逐版爬升（v1→v2→v3 明確步驟）；比程式碼新的版本
+   （降級情境）或無遷移路徑者直接拒絕——永不解析成半態。
 2. **寬容解析**：單筆壞規則／壞門檻值／壞群組狀態跳過並記入 `parse_issues`
    （警告日誌＋`storage_health` WS），不再拖死整檔；僅結構性坍塌致命。
 3. **隔離副本**：任何載入失敗或丟棄列，先將原始檔複製到

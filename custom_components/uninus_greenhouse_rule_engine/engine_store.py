@@ -488,6 +488,33 @@ def _write_text(path: str, text: str) -> None:
         fh.write(text)
 
 
+class _EngineFileStore(Store):
+    """Store subclass — envelope-version upgrades must never brick loads.
+
+    HA's Store (2026.12+) treats the constructor ``version`` as the
+    envelope MAJOR version: on a mismatch it calls ``_async_migrate_func``,
+    whose default raises NotImplementedError — and the load RAISES for any
+    major-version difference. Earlier builds of this integration wrote
+    envelopes 1/2/3 (one per ENGINE_STORAGE_VERSION bump), so every bump
+    raised on real data files — the 2026-12-22 farm-loss mechanism
+    (reproduced E2E on .223: a v1 file written by v0.3.0-rc1 failed to
+    load under v0.4.3 → degraded → empty).
+
+    The override returns the payload unchanged: HA re-saves it under the
+    current envelope (one-time normalization). The engine's own schema
+    migration lives INSIDE the payload (``version`` field + parse_file /
+    migrate_file) and is unit-tested independently of HA's Store.
+
+    KEEP THIS OVERRIDE IN EVERY FUTURE VERSION that bumps
+    ENGINE_STORAGE_VERSION — removing it re-introduces the brick.
+    """
+
+    async def _async_migrate_func(self, old_major_version, old_minor_version, old_data):
+        """Envelope normalization only — payload schema migration is
+        parse_file's job (migrate_file inside the payload)."""
+        return old_data
+
+
 class EngineStore:
     """Per-entry engine file: load / atomic full-file save.
 
@@ -503,7 +530,7 @@ class EngineStore:
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         self._hass = hass
         self._entry_id = entry_id
-        self._store = Store(
+        self._store = _EngineFileStore(
             hass, ENGINE_STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}{entry_id}"
         )
         self._degraded = False
@@ -538,6 +565,9 @@ class EngineStore:
                 self._entry_id, exc_info=True,
             )
             self._degraded = True
+            # The Store raised before handing us data — quarantine the raw
+            # file off disk anyway (v0.4.4: this path had no quarantine).
+            self._quarantine_path = await self._quarantine_file()
             return EngineFile()
         if data is None:
             return EngineFile()  # fresh entry — nothing to protect
@@ -589,6 +619,33 @@ class EngineStore:
         quarantine copy (if any) remains the recovery material."""
         self._degraded = False
         self._parse_issues = []
+
+    async def _quarantine_file(self) -> str | None:
+        """Best-effort quarantine when Store.async_load itself raised —
+        read the raw file off disk (the Store never handed us data)."""
+        try:
+            src = self._store.path
+        except Exception:
+            return None
+        try:
+            def _read():
+                with open(src, "r", encoding="utf-8") as fh:
+                    return fh.read()
+
+            text = await self._hass.async_add_executor_job(_read)
+            name = (
+                f"{STORAGE_KEY_PREFIX}{self._entry_id}"
+                f".quarantine-{int(time.time())}.json"
+            )
+            path = self._hass.config.path(".storage", name)
+            await self._hass.async_add_executor_job(_write_text, path, text)
+            return path
+        except Exception:
+            _LOGGER.warning(
+                "Could not quarantine engine file for entry %s",
+                self._entry_id, exc_info=True,
+            )
+            return None
 
     async def _quarantine(self, raw: Any) -> str | None:
         """Best-effort copy of the raw (unparsed) file for recovery."""
