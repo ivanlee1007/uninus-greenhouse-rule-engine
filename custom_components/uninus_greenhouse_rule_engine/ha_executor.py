@@ -42,11 +42,16 @@ from .executor import (
     demand_members,
     demand_step,
     expected_feedback_state,
+    feedback_aggregate,
     rearm_demand_state,
     restart_disarm_state,
+    run_marker_clear,
+    run_marker_entries,
+    run_marker_set,
     service_call_for,
     step_result,
 )
+from .rules import Action
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,12 +98,27 @@ class EntryExecutor:
         record["actions"] = results
         if not rule.actions:
             return
-        plan = build_dispatch_plan(
-            rule, hit, group.name,
-            now_iso=datetime.fromtimestamp(now).astimezone().isoformat(
-                timespec="seconds"),
-            unit_by_threshold=runtime.unit_by_threshold(),
-        )
+        try:
+            plan = build_dispatch_plan(
+                rule, hit, group.name,
+                now_iso=datetime.fromtimestamp(now).astimezone().isoformat(
+                    timespec="seconds"),
+                unit_by_threshold=runtime.unit_by_threshold(),
+                entity_groups=runtime._file.entity_groups,
+            )
+        except ValueError as err:
+            # Unknown entity-group reference (storage edited out from
+            # under the engine, or a rollback): every pending entry
+            # becomes failed with the reason — the record stays the
+            # honest audit trail and the hit never crashes the tick.
+            reason = str(err)[:200]
+            for i, action in enumerate(rule.actions):
+                results[i] = step_result(i, action.kind, "failed", reason)
+            _LOGGER.error(
+                "Dispatch plan build failed for rule %s: %s",
+                rule.name, err)
+            runtime._schedule_save()
+            return
         aborted = False
         for step, action in zip(plan, rule.actions):
             if aborted:
@@ -107,8 +127,10 @@ class EntryExecutor:
                 continue
             outcome = await self._run_step(step, action)
             results[step["index"]] = outcome
-            if outcome["status"] == "executed":
-                self._track_run(rule, step)
+            if outcome["status"] == "executed" or outcome.get("members"):
+                # Group steps track per member even on partial failure —
+                # the members that DID run must stay cuttable (★10).
+                self._track_run(rule, step, outcome)
             if outcome["status"] == "failed" and step["on_failure"] == "stop":
                 aborted = True
                 continue
@@ -131,6 +153,13 @@ class EntryExecutor:
                 # the hit and evaluates the demand IMMEDIATELY (never a
                 # bare turn_on that would bypass the OR-aggregate).
                 outcome = await self._run_demand_on(step, index)
+            elif step.get("group"):
+                # Entity-group step (decision ★3): the pure plan already
+                # resolved the member list; fan out here. Returns early —
+                # the single-target feedback block below must not run for
+                # a blanked step target.
+                outcome = await self._run_group_step(step, index)
+                return outcome
             else:
                 call = service_call_for(action)
                 if call is None:
@@ -165,6 +194,95 @@ class EntryExecutor:
                 _LOGGER.warning(
                     "Actuation feedback unconfirmed: %s expected %s (%s)",
                     step["target"], expected, confirmed)
+        return outcome
+
+    async def _run_group_step(self, step: dict, index: int) -> dict:
+        """One entity-group action, fanned out over its members.
+
+        Decision ★1 (group-level on_failure): ``stop`` halts the
+        remaining members at the first failure — service calls already
+        issued are never recalled; ``continue`` attempts every member.
+        Decision ★2 (feedback): each member is awaited SEQUENTIALLY (the
+        same cadence the historical multi-action rules produced — gentle
+        on shared motor power) and the group verdict is ``confirmed``
+        only when EVERY member confirmed. Decision ★6: an empty group
+        drives nothing and skips honestly. Decision ★3: the outcome is
+        ONE step entry carrying a per-member ``members`` array.
+        """
+        hass = self._runtime._hass
+        kind = step["kind"]
+        group = step.get("group") or {}
+        members = [str(m) for m in (group.get("members") or [])]
+        gname = str(group.get("name") or "")
+        if not members:
+            return step_result(index, kind, "skipped",
+                               f"entity group '{gname}' has no members")
+        on_failure = step.get("on_failure") or "stop"
+        expected = expected_feedback_state(kind)
+
+        def _mres(pos: int, member: str, status: str,
+                  detail: str = "") -> dict:
+            r = step_result(pos, kind, status, detail)
+            r["target"] = member
+            return r
+
+        member_results: list = []
+        aborted = False
+        for pos, member in enumerate(members):
+            if aborted:
+                member_results.append(
+                    _mres(pos, member, "skipped", "sequence aborted"))
+                continue
+            member_action = Action(kind=kind, target=member,
+                                   service=step.get("service") or "",
+                                   event_type=step.get("event_type") or "",
+                                   data=dict(step.get("data") or {}),
+                                   on_failure=on_failure)
+            status = "failed"
+            try:
+                call = service_call_for(member_action)
+                if call is None:
+                    member_results.append(
+                        _mres(pos, member, "failed", "no service mapping"))
+                else:
+                    domain, service, data = call
+                    await hass.services.async_call(
+                        domain, service, data, blocking=True)
+                    member_results.append(_mres(pos, member, "executed"))
+                    status = "executed"
+            except Exception as err:  # noqa: BLE001 — one bad member must
+                # not kill the group; on_failure decides what happens next
+                member_results.append(
+                    _mres(pos, member, "failed", str(err)[:200]))
+            if status == "executed" and expected:
+                verdict = await self._await_feedback(member, expected)
+                member_results[-1]["feedback"] = verdict
+                if verdict != "confirmed":
+                    # Never claim a stop that was not observed.
+                    _LOGGER.warning(
+                        "Actuation feedback unconfirmed: %s expected %s (%s)",
+                        member, expected, verdict)
+            if status == "failed" and on_failure == "stop":
+                aborted = True
+        ok = sum(1 for m in member_results if m["status"] == "executed")
+        failed = [m for m in member_results if m["status"] == "failed"]
+        if ok == len(members):
+            status = "executed"
+        elif failed:
+            status = "failed"
+        else:
+            status = "skipped"
+        detail = f"entity group '{gname}' {ok}/{len(members)}"
+        if failed:
+            detail += "; " + "; ".join(
+                f"{m['target']}: {m['detail']}" for m in failed)[:300]
+        outcome = {"index": index, "kind": kind, "status": status,
+                   "detail": detail}
+        outcome["members"] = member_results
+        agg = feedback_aggregate(
+            [m.get("feedback") or "" for m in member_results])
+        if agg:
+            outcome["feedback"] = agg
         return outcome
 
     async def _await_feedback(self, target: str, expected: str,
@@ -203,7 +321,8 @@ class EntryExecutor:
             unsub()
 
     # ------------------------------------------- max-runtime bookkeeping
-    def _track_run(self, rule, step: dict) -> None:
+    def _track_run(self, rule, step: dict,
+                   outcome: dict | None = None) -> None:
         """Set/clear the persisted run marker for max-runtime tracking.
 
         Only rules with a ``max_runtime_seconds`` limit are tracked, and
@@ -213,6 +332,11 @@ class EntryExecutor:
         a run that is still over its limit after a restart is the safe
         side. An observed stable OFF state also ends the run (see the
         cutoff sweep); a released condition ends it without a fault.
+
+        Entity-group steps (decision ★10) mark EVERY driven member with
+        its own per-member marker, so the cutoff sweep cuts each member
+        independently; on partial failure only the members that actually
+        ran are marked (``outcome`` carries the per-member statuses).
         """
         if getattr(rule, "max_runtime_seconds", None) is None:
             return
@@ -223,6 +347,23 @@ class EntryExecutor:
             # demand-level cutoff is an M4 water-parity concern).
             return
         row = self._runtime._file.runtime.setdefault(rule.id, {})
+        if step.get("group"):
+            members = [str(m) for m in
+                       ((step.get("group") or {}).get("members") or [])]
+            if kind in ON_KINDS:
+                done = members
+                if outcome is not None:
+                    done = [str(m.get("target"))
+                            for m in (outcome.get("members") or [])
+                            if m.get("status") == "executed"
+                            and m.get("target")]
+                now = time.time()
+                for member in done:
+                    run_marker_set(row, member, kind, now)
+            elif kind in OFF_KINDS:
+                for member in members:
+                    run_marker_clear(row, member)
+            return
         if kind in ON_KINDS:
             row["on_since"] = time.time()
             row["on_target"] = step["target"]
@@ -251,76 +392,75 @@ class EntryExecutor:
                 if getattr(rule, "max_runtime_seconds", None) is None:
                     continue
                 row = runtime._file.runtime.get(rule.id) or {}
-                on_since = row.get("on_since")
-                target = row.get("on_target")
-                if not on_since or not target:
+                # Per-member markers (decision ★10): legacy single-marker
+                # rows migrate into the same view, group rows carry one
+                # marker per driven member.
+                entries = run_marker_entries(row)
+                if not entries:
                     continue
                 if not bool(levels.get(rule.id, False)):
                     # Condition released — a normal end, not a fault.
-                    self._clear_run(row)
+                    run_marker_clear(row)
                     changed = True
                     continue
-                verdict = check_max_runtime(
-                    rule, on_since=on_since, now=now, still_holds=True)
-                if verdict is None:
-                    # Under the limit — but an observed stable OFF state
-                    # ends the run too (manual off, or the device reset).
-                    off_state = ("closed"
-                                 if row.get("on_kind") == "cover_open"
-                                 else "off")
-                    state = hass.states.get(target)
-                    if state is not None and state.state == off_state:
-                        self._clear_run(row)
-                        changed = True
-                    continue
-                # Over the limit while the condition holds → CUT.
-                on_action = next(
-                    (a for a in rule.actions
-                     if a.kind in ON_KINDS and a.target == target), None)
-                if on_action is None:
-                    self._clear_run(row)
+                for target, marker in list(entries.items()):
+                    verdict = check_max_runtime(
+                        rule, on_since=marker["on_since"], now=now,
+                        still_holds=True)
+                    if verdict is None:
+                        # Under the limit — but an observed stable OFF state
+                        # ends the run too (manual off, or the device reset).
+                        off_state = ("closed"
+                                     if marker["on_kind"] == "cover_open"
+                                     else "off")
+                        state = hass.states.get(target)
+                        if state is not None and state.state == off_state:
+                            run_marker_clear(row, target)
+                            changed = True
+                        continue
+                    # Over the limit while the condition holds → CUT this
+                    # member. Clear BEFORE the service call: a slow/failed
+                    # cut must never double-fire on the next tick.
+                    run_marker_clear(row, target)
                     changed = True
-                    continue
-                # Clear BEFORE the service call: a slow/failed cut must
-                # never double-fire on the next tick.
-                self._clear_run(row)
-                changed = True
-                call = cutoff_call_for(on_action)
-                status, detail = "executed", "max-runtime cutoff"
-                if call is not None:
-                    try:
-                        await hass.services.async_call(
-                            call[0], call[1], call[2], blocking=True)
-                    except Exception as err:  # noqa: BLE001
-                        status, detail = "failed", str(err)[:200]
-                        _LOGGER.error(
-                            "Max-runtime cutoff call failed for %s: %s",
-                            target, err)
-                record = {
-                    "ts": now,
-                    "group_id": group.id,
-                    "group": group.name,
-                    "rule_id": rule.id,
-                    "rule": rule.name,
-                    "lane": "control",
-                    "edge": False,
-                    "cooldown_skipped": False,
-                    "conditions": [],
-                    "cutoff": verdict,
-                    "actions": [step_result(0, on_action.kind, status,
-                                            detail)],
-                    "fired_count": int(row.get("fired_count", 0)),
-                }
-                append_record(runtime._file.records, record)
-                hass.bus.async_fire(
-                    EVENT_RULE_CUTOFF,
-                    {"entry_id": runtime._entry.entry_id, **record},
-                )
-                _LOGGER.warning(
-                    "Max-runtime cutoff: rule %s ran %.0fs (limit %.0fs) "
-                    "on %s — %s",
-                    rule.name, verdict["elapsed"], verdict["limit"],
-                    target, status)
+                    member_action = Action(kind=marker["on_kind"],
+                                           target=target)
+                    call = cutoff_call_for(member_action)
+                    status, detail = "executed", "max-runtime cutoff"
+                    if call is not None:
+                        try:
+                            await hass.services.async_call(
+                                call[0], call[1], call[2], blocking=True)
+                        except Exception as err:  # noqa: BLE001
+                            status, detail = "failed", str(err)[:200]
+                            _LOGGER.error(
+                                "Max-runtime cutoff call failed for %s: %s",
+                                target, err)
+                    record = {
+                        "ts": now,
+                        "group_id": group.id,
+                        "group": group.name,
+                        "rule_id": rule.id,
+                        "rule": rule.name,
+                        "lane": "control",
+                        "edge": False,
+                        "cooldown_skipped": False,
+                        "conditions": [],
+                        "cutoff": verdict,
+                        "actions": [step_result(
+                            0, marker["on_kind"], status, detail)],
+                        "fired_count": int(row.get("fired_count", 0)),
+                    }
+                    append_record(runtime._file.records, record)
+                    hass.bus.async_fire(
+                        EVENT_RULE_CUTOFF,
+                        {"entry_id": runtime._entry.entry_id, **record},
+                    )
+                    _LOGGER.warning(
+                        "Max-runtime cutoff: rule %s ran %.0fs (limit %.0fs) "
+                        "on %s — %s",
+                        rule.name, verdict["elapsed"], verdict["limit"],
+                        target, status)
         if changed:
             runtime._schedule_save()
 
