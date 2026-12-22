@@ -614,5 +614,40 @@ class TestEntityGroup(unittest.TestCase):
                          expected)
 
 
+class TestActionGroup(unittest.TestCase):
+    def test_group_xor_target_actuation(self):
+        a = rules.validate_action({"kind": "cover_close", "group": "g1"})
+        self.assertEqual(a.group, "g1")
+        self.assertEqual(a.target, "")
+        with self.assertRaises(ValueError):
+            rules.validate_action({"kind": "cover_close",
+                                   "target": "cover.a", "group": "g1"})
+        with self.assertRaises(ValueError):
+            rules.validate_action({"kind": "cover_close"})
+
+    def test_group_rejected_for_non_actuation(self):
+        with self.assertRaises(ValueError):
+            rules.validate_action({"kind": "fire_event",
+                                   "event_type": "test_event", "group": "g1"})
+        with self.assertRaises(ValueError):
+            rules.validate_action({"kind": "service_call",
+                                   "service": "notify.persistent",
+                                   "group": "g1"})
+
+    def test_group_bad_id_rejected(self):
+        with self.assertRaises(ValueError):
+            rules.validate_action({"kind": "cover_close", "group": "Bad ID!"})
+
+    def test_group_serialize_roundtrip(self):
+        a = rules.validate_action({"kind": "device_turn_on", "group": "g1"})
+        self.assertEqual(rules.serialize_action(a)["group"], "g1")
+        b = rules.validate_action({"kind": "cover_close", "target": "cover.a"})
+        self.assertNotIn("group", rules.serialize_action(b))
+
+    def test_action_object_passthrough(self):
+        a = rules.Action(kind="cover_close", group="g1")
+        self.assertIs(rules.validate_action(a), a)
+
+
 if __name__ == "__main__":
     unittest.main()

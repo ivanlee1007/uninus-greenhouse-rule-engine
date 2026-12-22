@@ -91,6 +91,10 @@ class Action:
     data: dict = field(default_factory=dict)
     delay_after: float = 0.0
     on_failure: str = "stop"
+    # Entity-group alias reference (actuation kinds only, mutually
+    # exclusive with ``target``). Appended last: positional construction
+    # order of the historical fields stays untouched.
+    group: str = ""
 
 
 @dataclass
@@ -333,8 +337,20 @@ def validate_action(raw) -> Action:
     if kind not in ACTION_KINDS:
         raise ValueError(f"action.kind must be one of {ACTION_KINDS}")
     target = str(raw.get("target") or "").strip()
-    if kind in ACTUATION_KINDS and not _entity_ok(target):
-        raise ValueError(f"action {kind} requires a valid target entity")
+    group = str(raw.get("group") or "").strip()
+    if kind in ACTUATION_KINDS:
+        if group:
+            if target:
+                raise ValueError(
+                    f"action {kind}: target and group are mutually exclusive")
+            if not GROUP_ID_RE.fullmatch(group):
+                raise ValueError(f"action {kind}: invalid group id {group!r}")
+        elif not _entity_ok(target):
+            raise ValueError(
+                f"action {kind} requires a valid target entity or group")
+    elif group:
+        raise ValueError(
+            f"action {kind}: group is only valid for actuation kinds")
     service = str(raw.get("service") or "").strip()
     event_type = str(raw.get("event_type") or "").strip()
     if kind == "service_call" and not SERVICE_RE.fullmatch(service):
@@ -362,7 +378,7 @@ def validate_action(raw) -> Action:
         raise ValueError(f"action.on_failure must be one of {ON_FAILURE_MODES}")
     return Action(kind=kind, target=target, service=service,
                   event_type=event_type, data=data, delay_after=delay,
-                  on_failure=on_failure)
+                  on_failure=on_failure, group=group)
 
 
 def validate_rule(raw) -> Rule:
@@ -564,10 +580,15 @@ def serialize_node(node) -> dict:
 
 
 def serialize_action(action: Action) -> dict:
-    return {"kind": action.kind, "target": action.target,
-            "service": action.service, "event_type": action.event_type,
-            "data": action.data, "delay_after": action.delay_after,
-            "on_failure": action.on_failure}
+    d = {"kind": action.kind, "target": action.target,
+         "service": action.service, "event_type": action.event_type,
+         "data": action.data, "delay_after": action.delay_after,
+         "on_failure": action.on_failure}
+    if action.group:
+        # Written only when set — group-less actions keep the historical
+        # serialization shape byte-for-byte.
+        d["group"] = action.group
+    return d
 
 
 def serialize_rule(rule: Rule) -> dict:
