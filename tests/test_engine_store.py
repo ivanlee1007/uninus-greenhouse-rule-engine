@@ -120,6 +120,23 @@ class TestParseFile(unittest.TestCase):
         self.assertTrue(gs.auto_master)
         self.assertEqual(gs.rules, [])
 
+    def test_locked_flag_roundtrip(self):
+        # v0.7.4: locked survives storage parse → serialize → parse
+        data = mk_file_dict(groups={
+            "g1": {"name": "F", "enabled": True, "auto_master": True,
+                   "locked": True, "rules": []},
+        })
+        ef = parse_file(data)
+        self.assertTrue(ef.groups["g1"].locked)
+        out = serialize_file(ef)
+        self.assertTrue(out["groups"]["g1"]["locked"])
+        ef2 = parse_file(out)
+        self.assertTrue(ef2.groups["g1"].locked)
+
+    def test_locked_defaults_false_when_missing(self):
+        ef = parse_file(mk_file_dict(groups={"g2": {"name": "G", "rules": []}}))
+        self.assertFalse(ef.groups["g2"].locked)
+
     def test_bad_rule_skipped_with_issue(self):
         """v0.4.3: one invalid rule is skipped + reported — it must never
         take the whole file down (the old raise-everything behavior was the

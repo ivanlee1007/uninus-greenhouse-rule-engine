@@ -13,7 +13,7 @@ Shape (version 1)::
     {
       "version": 1,
       "groups": {"<group_id>": {"name": str, "enabled": bool,
-                                 "auto_master": bool,
+                                 "auto_master": bool, "locked": bool,
                                  "rules": [<serialized rule>...]}},
       "thresholds": [<serialized threshold>...],
       "runtime": {"<rule_id>": {"last_fired", "fired_count", "prev",
@@ -107,6 +107,7 @@ class GroupState:
     name: str = ""
     enabled: bool = True
     auto_master: bool = True
+    locked: bool = False  # v0.7.4: group freeze flag (card-enforced guard)
     rules: list = field(default_factory=list)
 
 
@@ -231,6 +232,7 @@ def _parse_groups(raw: Any, issues: list | None = None) -> dict[str, GroupState]
             name=str(graw.get("name") or ""),
             enabled=bool(graw.get("enabled", True)),
             auto_master=bool(graw.get("auto_master", True)),
+            locked=bool(graw.get("locked", False)),
             rules=rules,
         )
     return groups
@@ -422,6 +424,7 @@ def serialize_file(engine_file: EngineFile) -> dict:
                 "name": gs.name,
                 "enabled": gs.enabled,
                 "auto_master": gs.auto_master,
+                "locked": gs.locked,
                 "rules": [serialize_rule(r) for r in gs.rules],
             }
             for gid, gs in engine_file.groups.items()

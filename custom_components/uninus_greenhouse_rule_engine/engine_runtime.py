@@ -60,6 +60,7 @@ def group_from_state(gs: GroupState) -> RuleGroup:
         name=gs.name,
         enabled=gs.enabled,
         auto_master=gs.auto_master,
+        locked=gs.locked,
         rules=list(gs.rules),
     )
 

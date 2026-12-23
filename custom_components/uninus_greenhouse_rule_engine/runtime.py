@@ -688,6 +688,7 @@ class RuleRuntime:
             "name": group.name,
             "enabled": group.enabled,
             "auto_master": group.auto_master,
+            "locked": group.locked,
             "rules": rules,
             "matched": matched_count,
             "enabled_count": enabled_count,
@@ -743,6 +744,7 @@ class RuleRuntime:
             name=group.name,
             enabled=group.enabled,
             auto_master=group.auto_master,
+            locked=group.locked,
             rules=list(group.rules),
         )
         self._file.groups[gid] = gs
@@ -1012,7 +1014,8 @@ class RuleRuntime:
         self._file.groups = {
             g.id: GroupState(
                 group_id=g.id, name=g.name, enabled=g.enabled,
-                auto_master=g.auto_master, rules=list(g.rules),
+                auto_master=g.auto_master, locked=g.locked,
+                rules=list(g.rules),
             )
             for g in final_groups
         }
