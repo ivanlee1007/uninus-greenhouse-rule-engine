@@ -121,6 +121,11 @@ class RuleGroup:
     enabled: bool = True
     auto_master: bool = True
     rules: list = field(default_factory=list)
+    # v0.7.3: group lock — a UI-level guard flag persisted with the group.
+    # When True the management card freezes the group (no rule edits, no
+    # reorder/add/delete). The engine stores and round-trips it; enforcement
+    # lives in the card so unlocking always stays possible.
+    locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -504,12 +509,13 @@ def validate_group(raw) -> RuleGroup:
         raise ValueError("group.name is required")
     enabled = bool(raw.get("enabled", True))
     auto_master = bool(raw.get("auto_master", True))
+    locked = bool(raw.get("locked", False))
     rules_raw = raw.get("rules") or []
     if not isinstance(rules_raw, list):
         raise ValueError("group.rules must be a list")
     rules = [validate_rule(item) for item in rules_raw]
     return RuleGroup(id=group_id, name=name, enabled=enabled,
-                     auto_master=auto_master, rules=rules)
+                     auto_master=auto_master, rules=rules, locked=locked)
 
 
 def validate_threshold(raw) -> ThresholdItem:
@@ -638,6 +644,7 @@ def serialize_rule(rule: Rule) -> dict:
 def serialize_group(group: RuleGroup) -> dict:
     return {"id": group.id, "name": group.name, "enabled": group.enabled,
             "auto_master": group.auto_master,
+            "locked": group.locked,
             "rules": [serialize_rule(rule) for rule in group.rules]}
 
 

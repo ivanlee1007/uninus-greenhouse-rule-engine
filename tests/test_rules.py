@@ -331,6 +331,17 @@ class TestGroup(unittest.TestCase):
         self.assertTrue(g.auto_master)
         self.assertEqual(len(g.rules), 1)
 
+    def test_locked_flag_roundtrip(self):
+        # v0.7.3: group lock flag persists across validate→serialize→validate
+        g = validate_group({"name": "G", "rules": []})
+        self.assertFalse(g.locked)
+        self.assertFalse(rules.serialize_group(g)["locked"])
+        locked = validate_group({"name": "G", "locked": True, "rules": []})
+        self.assertTrue(locked.locked)
+        self.assertTrue(rules.serialize_group(locked)["locked"])
+        again = validate_group(rules.serialize_group(locked))
+        self.assertTrue(again.locked)
+
     def test_name_required(self):
         with self.assertRaises(ValueError):
             validate_group({"rules": []})
