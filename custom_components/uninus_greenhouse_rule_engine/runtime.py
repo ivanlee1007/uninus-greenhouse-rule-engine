@@ -1031,6 +1031,11 @@ class RuleRuntime:
             "group": entry["group"],
             "started": entry["started"],
             "finished": entry["finished"],
+            # engine clock at serialization — the card computes 用時 from
+            # engine epochs so a skewed browser clock can't lie (the .223
+            # host clock has been observed minutes off); between polls the
+            # card extrapolates from this anchor.
+            "now": time.time(),
             "error": entry["error"],
             "matched_now": entry["matched_now"],
             "actions": record.get("actions") or [],
