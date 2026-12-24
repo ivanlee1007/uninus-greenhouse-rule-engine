@@ -112,6 +112,8 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_entity_group_delete,
         engine_ws.ws_group_set,
         engine_ws.ws_rules_test,
+        engine_ws.ws_rule_test_fire,
+        engine_ws.ws_rule_test_fire_status,
         engine_ws.ws_thresholds_list,
         engine_ws.ws_thresholds_save,
         engine_ws.ws_thresholds_set_value,

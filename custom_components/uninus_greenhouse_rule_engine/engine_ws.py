@@ -258,6 +258,65 @@ async def ws_rules_test(hass: HomeAssistant, connection, msg) -> None:
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/rule_test_fire",
+        vol.Required("entry_id"): str,
+        vol.Required("rule_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_rule_test_fire(hass: HomeAssistant, connection, msg) -> None:
+    """One-shot REAL dispatch of one saved rule (card test-fire, v0.8.0).
+
+    Goes through the production dispatch chain (real service calls,
+    feedback verdicts, delays) with every *** gate forced open and
+    all bookkeeping isolated — see ``RuleRuntime.fire_test``. The
+    confirm button in the card's dialog IS the authorization.
+    Unknown rule → ``rule_not_found`` (the card tells the user to
+    reload; saved-state only, decision ③)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        result = runtime.fire_test(msg["rule_id"])
+    except KeyError as err:
+        _send_error(connection, msg["id"], "rule_not_found", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rule_test_fire_status",
+        vol.Required("entry_id"): str,
+        vol.Required("test_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_rule_test_fire_status(hass: HomeAssistant, connection, msg) -> None:
+    """Poll one test-fire's live per-step results (v0.8.0).
+
+    ``actions`` is the same step_result feed the record ring shows for
+    real fires, so the panel renders executed/failed/skipped + feedback
+    verdicts identically. A vanished test_id (restart/eviction) →
+    ``not_found``; the card surfaces that honestly instead of freezing
+    a half-truth on screen."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    try:
+        result = runtime.test_fire_status(msg["test_id"])
+    except KeyError as err:
+        _send_error(connection, msg["id"], "not_found", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/thresholds_list",
         vol.Required("entry_id"): str,
     }

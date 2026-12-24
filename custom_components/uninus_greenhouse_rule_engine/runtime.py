@@ -75,12 +75,14 @@ from .engine_runtime import (
     UnknownEntityGroupError,
     affected_groups,
     build_record,
+    build_test_hit,
     build_threshold_index,
     check_entity_group_refs,
     entity_group_references,
     evaluate_entry,
     group_from_state,
     prune_runtime,
+    prune_test_fires,
     reset_group_history,
     resolve_threshold_values,
     runtime_views,
@@ -226,6 +228,10 @@ class RuleRuntime:
         # M2 executor shell — dispatch/feedback/cutoffs; every decision
         # lives in the pure executor core, this is the thin HA side.
         self._executor = EntryExecutor(self)
+        # v0.8.0 test-fire registry (card 實測 button): IN-MEMORY ONLY —
+        # never persisted, never exported, dies with the runtime. Bounded
+        # by prune_test_fires (oldest finished entries evicted first).
+        self._test_fires: dict = {}
 
     # ----------------------------------------------------------- properties
     @property
@@ -929,6 +935,106 @@ class RuleRuntime:
                 for hit in evaluation.hits
             ],
             "levels": dict(evaluation.levels),
+        }
+
+    # ------------------------------------------------------- test fire (v0.8.0)
+    def fire_test(self, rule_id: str) -> dict:
+        """One-shot REAL dispatch of a single SAVED rule (card 實測 button).
+
+        Saved-state only (decision ③): the rule is resolved from the
+        storage file, so unsaved card edits are structurally unreachable.
+        The synthetic hit (``build_test_hit``) forces every *** flag
+        open — the card's confirm button IS the authorization — and the
+        dispatch runs the production chain (same plan builder, same
+        ``_run_step``: real service calls, feedback verdicts, delay
+        waits, fail-stop). Bookkeeping is fully isolated: the record is
+        a throwaway dict owned by the in-memory registry (never appended
+        to the ring buffer), no EVENT_RULE_FIRED, episode/cooldown
+        untouched, no run markers, no shared-demand aggregate writes, no
+        storage save. Returns the initial view; the card polls
+        ``test_fire_status`` for per-step progress.
+        """
+        rule = self.rule_by_id(rule_id)
+        if rule is None:
+            raise KeyError(f"unknown rule {rule_id}")
+        group = None
+        for gs in self._file.groups.values():
+            if any(r.id == rule_id for r in gs.rules):
+                group = group_from_state(gs)
+                break
+        if group is None:  # pragma: no cover — rule_by_id found it
+            raise KeyError(f"unknown rule {rule_id}")
+        now = time.time()
+        states = self._collect_states()
+        threshold_values = self._threshold_values(states)
+        _matched, snaps = rule_level_match(rule, states, threshold_values)
+        hit = build_test_hit(rule, snaps)
+        record: dict = {"actions": []}
+        test_id = new_id()
+        entry = {
+            "test_id": test_id,
+            "status": "running",
+            "rule_id": rule.id,
+            "rule": rule.name,
+            "group": group.name,
+            "started": now,
+            "finished": None,
+            "error": None,
+            "matched_now": bool(_matched),
+            "record": record,
+        }
+        self._test_fires[test_id] = entry
+        prune_test_fires(self._test_fires)
+
+        def _done(error):
+            entry["status"] = "error" if error else "done"
+            entry["error"] = error
+            entry["finished"] = time.time()
+
+        self._executor.schedule_test_fire(group, hit, record, now, _done)
+        return self._test_fire_view(entry)
+
+    def test_fire_status(self, test_id: str) -> dict:
+        """Poll one test fire's live per-step results (WS polling).
+
+        ``actions`` is the SAME list the dispatch chain mutates in place,
+        so every poll shows current progress (pending → executed/failed/
+        skipped + feedback verdicts). A missing test_id (engine restart,
+        eviction) raises KeyError — the card then tells the user the test
+        no longer exists instead of showing a half-truth.
+        """
+        entry = self._test_fires.get(test_id)
+        if entry is None:
+            raise KeyError(f"unknown test fire {test_id}")
+        return self._test_fire_view(entry)
+
+    @staticmethod
+    def _test_fire_view(entry: dict) -> dict:
+        """Registry entry → WS payload. The record's actions list IS the
+        live step feed (step_result dicts, identical shape to the record
+        ring's entries); ``_delay`` rides along while a delay_after sleep
+        is in flight so the panel can count down honestly."""
+        record = entry["record"]
+        delay = record.get("_delay")
+        if delay:
+            # elapsed is computed HERE (engine clock) so the panel's
+            # countdown never depends on the browser's clock; the card
+            # extrapolates locally between polls and re-syncs each poll.
+            delay = dict(delay)
+            delay["elapsed"] = max(
+                0.0, time.time() - float(delay.get("since") or 0.0))
+        return {
+            "test_id": entry["test_id"],
+            "status": entry["status"],
+            "rule_id": entry["rule_id"],
+            "rule": entry["rule"],
+            "group": entry["group"],
+            "started": entry["started"],
+            "finished": entry["finished"],
+            "error": entry["error"],
+            "matched_now": entry["matched_now"],
+            "actions": record.get("actions") or [],
+            "delay": delay,
         }
 
     def export_payload(self, group_ids=None, threshold_mode="all",

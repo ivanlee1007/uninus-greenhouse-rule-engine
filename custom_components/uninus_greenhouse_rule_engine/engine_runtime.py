@@ -23,6 +23,9 @@ sensor change / timer tick:
   (requirement 4: only the groups whose inputs actually moved re-evaluate);
 - ``serialize_hit`` — one hit as the dry-run / WS response shape, with the
   ``would_execute`` projection for the M2 executor;
+- ``build_test_hit`` / ``prune_test_fires`` — the v0.8.0 test-fire pair:
+  a synthetic always-actionable hit (the card's 實測 button IS the
+  authorization) and the bound on its in-memory result registry;
 
 Audit semantics (M8 parity, user decision 2026-12-21): a fire produces the
 bus event + record + counter regardless of ``actuation_enabled`` (D5); D5
@@ -37,7 +40,9 @@ try:  # package import (runtime)
     from .const import NO_READING
     from .engine import RuleHit, apply_fire_policy, evaluate_group
     from .engine_store import EngineFile, GroupState
-    from .rules import ConditionGroup, RuleGroup, new_id, serialize_action
+    from .rules import (
+        ConditionGroup, RuleGroup, new_id, rule_lane, serialize_action,
+    )
 except ImportError:  # flat import — unit tests add the component dir
     from const import NO_READING  # type: ignore[no-redef]
     from engine import (  # type: ignore[no-redef]
@@ -45,7 +50,7 @@ except ImportError:  # flat import — unit tests add the component dir
     )
     from engine_store import EngineFile, GroupState  # type: ignore[no-redef]
     from rules import (  # type: ignore[no-redef]
-        ConditionGroup, RuleGroup, new_id, serialize_action,
+        ConditionGroup, RuleGroup, new_id, rule_lane, serialize_action,
     )
 
 
@@ -245,6 +250,71 @@ def serialize_hit(hit: RuleHit, *, actuation_enabled: bool = True,
         "conditions": [dict(s) for s in hit.snapshots],
         "actions": [serialize_action(a) for a in hit.rule.actions],
     }
+
+
+# --------------------------------------------------------------------------
+# Test-fire (v0.8.0 — card 實測 button): one-shot REAL dispatch of a single
+# saved rule. Pure helpers here; the HA shell (runtime.fire_test /
+# executor.schedule_test_fire) owns the side effects.
+# --------------------------------------------------------------------------
+
+TEST_FIRE_KEEP = 8
+
+
+def build_test_hit(rule, snapshots=()) -> RuleHit:
+    """Synthetic always-actionable hit for one-shot test-fire dispatch.
+
+    The card's 實測 button IS the authorization (user decision 2026-12-25):
+    every *** flag is forced — matched / qualified / cooldown_ok /
+    actionable, never shadowed — so D5, group auto_master, cooldown,
+    shadowing and episode latches never suppress a test fire. Snapshots
+    ride from a real ``rule_level_match`` pass so placeholder templates
+    ({sensor} / {value} / {threshold} / {unit}) resolve to CURRENT live
+    values, exactly like a real fire. ``lane`` follows the rule itself
+    (``rule_lane``) so group-step fan-out and demand routing behave the
+    same as in production.
+    """
+    return RuleHit(
+        rule=rule,
+        lane=rule_lane(rule),
+        matched=True,
+        edge=False,
+        qualified=True,
+        cooldown_ok=True,
+        actionable=True,
+        shadowed=False,
+        snapshots=tuple(snapshots),
+    )
+
+
+def prune_test_fires(fires: dict, keep: int = TEST_FIRE_KEEP) -> list:
+    """Bound the in-memory test-fire registry — return removed test ids.
+
+    Eviction is oldest-first (``started``), preferring FINISHED entries
+    so a run the card is still polling survives; running entries are
+    evicted only when there are not enough finished ones — a bounded
+    registry beats pinning memory forever. Never persisted, never
+    exported — the registry dies with the runtime (decision ②: results
+    live only in the transient panel).
+    """
+    overflow = len(fires) - keep
+    if overflow <= 0:
+        return []
+    ordered = sorted(fires.items(),
+                     key=lambda kv: (kv[1].get("started") or 0.0, kv[0]))
+    removed = [tid for tid, entry in ordered
+               if entry.get("status") != "running"][:overflow]
+    if len(removed) < overflow:
+        chosen = set(removed)
+        for tid, _entry in ordered:
+            if len(removed) >= overflow:
+                break
+            if tid not in chosen:
+                removed.append(tid)
+                chosen.add(tid)
+    for test_id in removed:
+        fires.pop(test_id, None)
+    return removed
 
 
 # --------------------------------------------------------------------------

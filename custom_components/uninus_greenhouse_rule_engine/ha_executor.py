@@ -31,6 +31,7 @@ from .const import (
     FEEDBACK_TIMEOUT_SECONDS,
     OFF_KINDS,
     ON_KINDS,
+    SHARED_DEMAND_KINDS,
 )
 from .engine_store import append_record
 from .executor import (
@@ -88,7 +89,38 @@ class EntryExecutor:
         """
         self._spawn(self._run_hit(group, hit, record, now))
 
-    async def _run_hit(self, group, hit, record: dict, now: float) -> None:
+    def schedule_test_fire(self, group, hit, record: dict, now: float,
+                           on_done) -> None:
+        """One-shot REAL dispatch for a test fire (v0.8.0).
+
+        Same chain as ``schedule_hit`` — identical dispatch plan, real
+        service calls, feedback verdicts, delay waits and fail-stop
+        semantics — but isolated from engine bookkeeping: the record is
+        a throwaway dict owned by the runtime's test registry (never
+        appended to the ring buffer), run markers are NOT tracked, the
+        shared-demand aggregate is NOT written, and nothing is saved.
+        ``on_done(error_or_None)`` fires exactly once when the sequence
+        ends (including cancellation) so the registry entry can close.
+        """
+
+        async def _runner():
+            error = None
+            try:
+                await self._run_hit(group, hit, record, now, test=True)
+            except asyncio.CancelledError:
+                error = "cancelled"
+                raise
+            except Exception as err:  # noqa: BLE001 — report, never stick
+                error = str(err)[:200]
+                _LOGGER.exception(
+                    "Test-fire dispatch failed for rule %s", hit.rule.name)
+            finally:
+                on_done(error)
+
+        self._spawn(_runner())
+
+    async def _run_hit(self, group, hit, record: dict, now: float,
+                       *, test: bool = False) -> None:
         runtime = self._runtime
         rule = hit.rule
         results = [
@@ -118,7 +150,8 @@ class EntryExecutor:
             _LOGGER.error(
                 "Dispatch plan build failed for rule %s: %s",
                 rule.name, err)
-            runtime._schedule_save()
+            if not test:
+                runtime._schedule_save()
             return
         aborted = False
         for step, action in zip(plan, rule.actions):
@@ -127,27 +160,53 @@ class EntryExecutor:
                     step["index"], step["kind"], "skipped", "sequence aborted",
                     step.get("target") or "")
                 continue
-            outcome = await self._run_step(step, action)
+            outcome = await self._run_step(step, action, test=test)
             results[step["index"]] = outcome
-            if outcome["status"] == "executed" or outcome.get("members"):
+            if not test and (outcome["status"] == "executed"
+                             or outcome.get("members")):
                 # Group steps track per member even on partial failure —
                 # the members that DID run must stay cuttable (★10).
+                # A test fire tracks NOTHING: the run belongs to the
+                # panel, not to the max-runtime bookkeeping.
                 self._track_run(rule, step, outcome)
             if outcome["status"] == "failed" and step["on_failure"] == "stop":
                 aborted = True
                 continue
             delay = float(step.get("delay_after") or 0.0)
             if delay > 0:
+                if test:
+                    # v0.8.0: surface the in-flight wait (which step's
+                    # delay_after is sleeping, total, engine-clock start)
+                    # so the test panel can count down honestly.
+                    record["_delay"] = {
+                        "index": step["index"],
+                        "total": delay,
+                        "since": time.time(),
+                    }
                 await asyncio.sleep(delay)
-        runtime._schedule_save()
+                if test:
+                    record.pop("_delay", None)
+        if not test:
+            runtime._schedule_save()
 
-    async def _run_step(self, step: dict, action) -> dict:
+    async def _run_step(self, step: dict, action, *,
+                        test: bool = False) -> dict:
         hass = self._runtime._hass
         runtime = self._runtime
         kind = step["kind"]
         index = step["index"]
         try:
-            if kind == "fire_event":
+            if test and kind in SHARED_DEMAND_KINDS:
+                # v0.8.0 isolation (approved mockup edge case: 實測不寫
+                # 共享狀態): a test fire never touches the demand
+                # aggregate — no member registration, no disarm write,
+                # no EVENT_DEMAND. Report the skip honestly instead of
+                # half-executing it.
+                outcome = step_result(
+                    index, kind, "skipped",
+                    "test fire — shared demand aggregate untouched",
+                    step.get("target") or "")
+            elif kind == "fire_event":
                 hass.bus.async_fire(step["event_type"], step["data"] or {})
                 outcome = step_result(index, kind, "executed", "",
                                       step.get("target") or "")
