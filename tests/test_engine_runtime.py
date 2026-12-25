@@ -699,5 +699,19 @@ class TestStructuralFaultsEntityGroups(unittest.TestCase):
         self.assertNotIn("entity group gone missing", faults)
 
 
+class TestPreImportSnapshot(unittest.TestCase):
+    """v0.10.0: a ``replace`` import snapshots the current state BEFORE
+    mutating (an accidental replace is otherwise unrecoverable —
+    production incident 2026-12-25); ``merge`` is the routine upsert and
+    must not consume backup-rotation slots."""
+
+    def test_snapshot_policy(self):
+        fn = getattr(engine_runtime, "pre_import_snapshot", None)
+        self.assertIsNotNone(fn, "engine_runtime.pre_import_snapshot missing")
+        for mode, expected in (("replace", True), ("merge", False),
+                               (None, True), ("", True)):
+            self.assertEqual(fn(mode), expected, f"mode={mode!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

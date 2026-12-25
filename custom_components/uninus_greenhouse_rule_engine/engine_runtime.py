@@ -498,3 +498,19 @@ def structural_faults(group, thresholds, known_entities,
     return sorted(faults)
 
 
+def pre_import_snapshot(mode) -> bool:
+    """Whether an ``engine_import`` must snapshot the CURRENT state
+    BEFORE mutating it (v0.10.0).
+
+    ``replace`` makes the envelope the whole engine — an accidental
+    replace is otherwise unrecoverable (production incident
+    2026-12-25), so the runtime takes a backup snapshot first
+    (best effort; the store's degraded guard still applies inside
+    ``async_backup``). ``merge`` is the routine upsert path and must
+    NOT consume rotation slots. Unknown/missing modes fail safe
+    toward snapshotting; ``import_payload`` rejects them before any
+    mutation anyway.
+    """
+    return str(mode or "replace") == "replace"
+
+

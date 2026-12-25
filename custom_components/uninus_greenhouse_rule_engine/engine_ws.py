@@ -465,7 +465,10 @@ async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
     try:
-        result = runtime.import_payload(msg["payload"], mode=msg.get("mode", "replace"))
+        # v0.10.0: replace imports take a pre-mutation safety snapshot
+        # (import_payload_async) — an accidental replace is recoverable.
+        result = await runtime.import_payload_async(
+            msg["payload"], mode=msg.get("mode", "replace"))
     except ClaimConflictError as err:
         _send_error(connection, msg["id"], "claim_conflict", str(err))
         return

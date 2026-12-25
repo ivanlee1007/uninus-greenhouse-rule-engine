@@ -81,6 +81,7 @@ from .engine_runtime import (
     entity_group_references,
     evaluate_entry,
     group_from_state,
+    pre_import_snapshot,
     prune_runtime,
     prune_test_fires,
     reset_group_history,
@@ -1157,6 +1158,29 @@ class RuleRuntime:
                 "mode": mode, "imported_groups": len(groups),
                 "imported_thresholds": len(cleaned),
                 "entity_groups": len(merged_entity_groups)}
+
+    async def import_payload_async(self, payload: dict, mode: str = "replace") -> dict:
+        """Async import entry (v0.10.0): ``replace`` snapshots the CURRENT
+        state BEFORE the destructive mutation — the recovery point for an
+        accidental replace (production incident 2026-12-25: one-click
+        replace wiped every group with no confirm and no snapshot).
+        Best effort: a skipped snapshot (store degraded guard) or a failed
+        one never blocks the import; both are logged. ``merge`` skips the
+        snapshot — routine upserts must not consume rotation slots."""
+        if pre_import_snapshot(mode):
+            try:
+                snap = await self.trigger_backup()
+                if snap:
+                    _LOGGER.info(
+                        "Pre-import safety snapshot (replace mode): %s (%d kept)",
+                        snap.get("path"), snap.get("kept", 0),
+                    )
+            except Exception:
+                _LOGGER.warning(
+                    "Pre-import backup failed — proceeding with replace import",
+                    exc_info=True,
+                )
+        return self.import_payload(payload, mode=mode)
 
     def _prune_runtime(self) -> None:
         live = {r.id for gs in self._file.groups.values() for r in gs.rules}
