@@ -118,6 +118,7 @@ def _register_engine_ws(hass: HomeAssistant) -> None:
         engine_ws.ws_thresholds_save,
         engine_ws.ws_thresholds_set_value,
         engine_ws.ws_records_list,
+        engine_ws.ws_ops_list,
         engine_ws.ws_engine_export,
         engine_ws.ws_engine_import,
         engine_ws.ws_demands_list,

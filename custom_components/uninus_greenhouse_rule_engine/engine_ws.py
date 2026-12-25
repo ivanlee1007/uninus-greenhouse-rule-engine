@@ -39,6 +39,23 @@ def _send_error(connection, msg_id: Any, code: str, message: str) -> None:
     connection.send_error(msg_id, code, message)
 
 
+def _audit(connection, msg, op: str, outcome: str, *, error: str = "",
+           detail: dict | None = None, runtime=None) -> None:
+    """Operation-audit shim (v0.11.0): append one entry to the ops ring.
+
+    ``runtime is None`` (entry not loaded) → nothing to append to; HA
+    core logs the WS-level error anyway. Audited outcomes: "ok" on
+    success, "error" with the WS error code on every failure path — a
+    refused destructive attempt is exactly the evidence the ring exists
+    for (2026-12-25 production incident)."""
+    if runtime is None:
+        return
+    runtime.record_operation(
+        connection, op, outcome, error=error, detail=detail,
+        card_version=str(msg.get("card_version") or ""),
+    )
+
+
 @websocket_api.websocket_command(
     {vol.Required("type"): f"{DOMAIN}/groups_list", vol.Required("entry_id"): str}
 )
@@ -66,6 +83,7 @@ async def ws_groups_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/group_save",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("group"): dict,
     }
 )
@@ -77,17 +95,29 @@ async def ws_group_save(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    g_raw = msg["group"] if isinstance(msg.get("group"), dict) else {}
+    g_detail = {"name": str(g_raw.get("name") or ""),
+                "rules": len(g_raw.get("rules") or []),
+                "new": not str(g_raw.get("id") or "")}
     try:
         group = runtime.save_group(msg["group"])
     except ClaimConflictError as err:
+        _audit(connection, msg, "group_save", "error",
+               error="claim_conflict", detail=g_detail, runtime=runtime)
         _send_error(connection, msg["id"], "claim_conflict", str(err))
         return
     except UnknownEntityGroupError as err:
+        _audit(connection, msg, "group_save", "error",
+               error="unknown_entity_group", detail=g_detail, runtime=runtime)
         _send_error(connection, msg["id"], "unknown_entity_group", str(err))
         return
     except ValueError as err:
+        _audit(connection, msg, "group_save", "error",
+               error="invalid_group", detail=g_detail, runtime=runtime)
         _send_error(connection, msg["id"], "invalid_group", str(err))
         return
+    _audit(connection, msg, "group_save", "ok",
+           detail={**g_detail, "group_id": group.id}, runtime=runtime)
     connection.send_result(msg["id"], {"group_id": group.id})
 
 
@@ -95,6 +125,7 @@ async def ws_group_save(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/group_delete",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("group_id"): str,
     }
 )
@@ -107,11 +138,16 @@ async def ws_group_delete(hass: HomeAssistant, connection, msg) -> None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
     if not runtime.delete_group(msg["group_id"]):
+        _audit(connection, msg, "group_delete", "error",
+               error="not_found", detail={"group_id": msg["group_id"]},
+               runtime=runtime)
         _send_error(
             connection, msg["id"], "not_found",
             f"Unknown group {msg['group_id']}",
         )
         return
+    _audit(connection, msg, "group_delete", "ok",
+           detail={"group_id": msg["group_id"]}, runtime=runtime)
     connection.send_result(msg["id"], {"deleted": msg["group_id"]})
 
 
@@ -136,6 +172,7 @@ async def ws_entity_groups_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/entity_group_save",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         # NOT "id": HA's WS envelope owns the ``id`` key (the frontend
         # overwrites it with its own numeric counter), so a payload field
         # named id always fails str validation — field-proven in rc1/rc2.
@@ -159,8 +196,18 @@ async def ws_entity_group_save(hass: HomeAssistant, connection, msg) -> None:
             "members": msg["members"],
         })
     except ValueError as err:
+        _audit(connection, msg, "entity_group_save", "error",
+               error="invalid_group",
+               detail={"name": msg.get("name", ""),
+                       "members": len(msg.get("members") or [])},
+               runtime=runtime)
         _send_error(connection, msg["id"], "invalid_group", str(err))
         return
+    _audit(connection, msg, "entity_group_save", "ok",
+           detail={"group_id": str((row or {}).get("id") or ""),
+                   "name": msg.get("name", ""),
+                   "members": len(msg.get("members") or [])},
+           runtime=runtime)
     connection.send_result(msg["id"], {"entity_group": row})
 
 
@@ -168,6 +215,7 @@ async def ws_entity_group_save(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/entity_group_delete",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("group_id"): str,
     }
 )
@@ -183,14 +231,22 @@ async def ws_entity_group_delete(hass: HomeAssistant, connection, msg) -> None:
     try:
         deleted = runtime.delete_entity_group(msg["group_id"])
     except EntityGroupInUseError as err:
+        _audit(connection, msg, "entity_group_delete", "error",
+               error="group_in_use", detail={"group_id": msg["group_id"]},
+               runtime=runtime)
         _send_error(connection, msg["id"], "group_in_use", str(err))
         return
     if not deleted:
+        _audit(connection, msg, "entity_group_delete", "error",
+               error="not_found", detail={"group_id": msg["group_id"]},
+               runtime=runtime)
         _send_error(
             connection, msg["id"], "not_found",
             f"Unknown entity group {msg['group_id']}",
         )
         return
+    _audit(connection, msg, "entity_group_delete", "ok",
+           detail={"group_id": msg["group_id"]}, runtime=runtime)
     connection.send_result(msg["id"], {"deleted": msg["group_id"]})
 
 
@@ -198,6 +254,7 @@ async def ws_entity_group_delete(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/group_set",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("group_id"): str,
         vol.Optional("enabled"): bool,
         vol.Optional("auto_master"): bool,
@@ -217,12 +274,19 @@ async def ws_group_set(hass: HomeAssistant, connection, msg) -> None:
         enabled=msg.get("enabled"),
         auto_master=msg.get("auto_master"),
     )
+    flag_detail = {"group_id": msg["group_id"],
+                   "enabled": msg.get("enabled"),
+                   "auto_master": msg.get("auto_master")}
     if gs is None:
+        _audit(connection, msg, "group_set", "error",
+               error="not_found", detail=flag_detail, runtime=runtime)
         _send_error(
             connection, msg["id"], "not_found",
             f"Unknown group {msg['group_id']}",
         )
         return
+    _audit(connection, msg, "group_set", "ok",
+           detail=flag_detail, runtime=runtime)
     connection.send_result(msg["id"], {"group_id": gs.group_id})
 
 
@@ -260,6 +324,7 @@ async def ws_rules_test(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/rule_test_fire",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("rule_id"): str,
     }
 )
@@ -278,11 +343,16 @@ async def ws_rule_test_fire(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    f_detail = {"rule_id": msg["rule_id"]}
     try:
         result = runtime.fire_test(msg["rule_id"])
     except KeyError as err:
+        _audit(connection, msg, "rule_test_fire", "error",
+               error="rule_not_found", detail=f_detail, runtime=runtime)
         _send_error(connection, msg["id"], "rule_not_found", str(err))
         return
+    _audit(connection, msg, "rule_test_fire", "ok",
+           detail=f_detail, runtime=runtime)
     connection.send_result(msg["id"], result)
 
 
@@ -336,6 +406,7 @@ async def ws_thresholds_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/thresholds_save",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("thresholds"): list,
     }
 )
@@ -348,11 +419,16 @@ async def ws_thresholds_save(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    t_detail = {"count": len(msg.get("thresholds") or [])}
     try:
         merged = runtime.save_thresholds(msg["thresholds"])
     except ValueError as err:
+        _audit(connection, msg, "thresholds_save", "error",
+               error="invalid_thresholds", detail=t_detail, runtime=runtime)
         _send_error(connection, msg["id"], "invalid_thresholds", str(err))
         return
+    _audit(connection, msg, "thresholds_save", "ok",
+           detail=t_detail, runtime=runtime)
     connection.send_result(msg["id"], {"thresholds": runtime.threshold_views()})
 
 
@@ -360,6 +436,7 @@ async def ws_thresholds_save(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/thresholds_set_value",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("threshold_id"): str,
         vol.Required("value"): vol.Coerce(float),
     }
@@ -374,14 +451,21 @@ async def ws_thresholds_set_value(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    f_detail = {"threshold_id": msg["threshold_id"]}
     try:
         clamped = runtime.set_threshold_value(msg["threshold_id"], msg["value"])
     except AdoptedThresholdError as err:
+        _audit(connection, msg, "thresholds_set_value", "error",
+               error="adopted_threshold", detail=f_detail, runtime=runtime)
         _send_error(connection, msg["id"], "adopted_threshold", str(err))
         return
     except (KeyError, TypeError, ValueError) as err:
+        _audit(connection, msg, "thresholds_set_value", "error",
+               error="not_found", detail=f_detail, runtime=runtime)
         _send_error(connection, msg["id"], "not_found", str(err))
         return
+    _audit(connection, msg, "thresholds_set_value", "ok",
+           detail={**f_detail, "value": clamped}, runtime=runtime)
     connection.send_result(msg["id"], {"value": clamped})
 
 
@@ -410,6 +494,26 @@ async def ws_records_list(hass: HomeAssistant, connection, msg) -> None:
     connection.send_result(
         msg["id"], {"records": runtime.records_list(msg["limit"], flt)}
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/ops_list",
+        vol.Required("entry_id"): str,
+        vol.Optional("limit", default=100): int,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_ops_list(hass: HomeAssistant, connection, msg) -> None:
+    """Operation-audit ring, newest-first (v0.11.0 — the card's 資料 tab
+    操作稽核 section). Read-only: entries are appended by the audited
+    handlers and never edited or deleted (audit integrity)."""
+    runtime = _runtime(hass, msg["entry_id"])
+    if runtime is None:
+        _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
+        return
+    connection.send_result(msg["id"], {"ops": runtime.ops_list(msg["limit"])})
 
 
 @websocket_api.websocket_command(
@@ -449,6 +553,7 @@ async def ws_engine_export(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/engine_import",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("payload"): dict,
         vol.Optional("mode", default="replace"): str,
     }
@@ -464,20 +569,34 @@ async def ws_engine_import(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    p_groups = [g for g in (payload.get("groups") or []) if isinstance(g, dict)]
+    i_detail = {"mode": msg.get("mode", "replace"),
+                "groups": len(p_groups),
+                "rules": sum(len(g.get("rules") or []) for g in p_groups),
+                "thresholds": len(payload.get("thresholds") or [])}
     try:
         # v0.10.0: replace imports take a pre-mutation safety snapshot
         # (import_payload_async) — an accidental replace is recoverable.
         result = await runtime.import_payload_async(
             msg["payload"], mode=msg.get("mode", "replace"))
     except ClaimConflictError as err:
+        _audit(connection, msg, "engine_import", "error",
+               error="claim_conflict", detail=i_detail, runtime=runtime)
         _send_error(connection, msg["id"], "claim_conflict", str(err))
         return
     except UnknownEntityGroupError as err:
+        _audit(connection, msg, "engine_import", "error",
+               error="unknown_entity_group", detail=i_detail, runtime=runtime)
         _send_error(connection, msg["id"], "unknown_entity_group", str(err))
         return
     except ValueError as err:
+        _audit(connection, msg, "engine_import", "error",
+               error="invalid_payload", detail=i_detail, runtime=runtime)
         _send_error(connection, msg["id"], "invalid_payload", str(err))
         return
+    _audit(connection, msg, "engine_import", "ok",
+           detail=i_detail, runtime=runtime)
     connection.send_result(msg["id"], result)
 
 
@@ -501,6 +620,7 @@ async def ws_demands_list(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/demand_rearm",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("target"): str,
         # PLAIN bool — never vol.Boolean here: voluptuous's Boolean
         # validator flipped false → true on .223 (every disarm request
@@ -519,11 +639,16 @@ async def ws_demand_rearm(hass: HomeAssistant, connection, msg) -> None:
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    d_detail = {"target": msg["target"], "armed": bool(msg.get("armed"))}
     try:
         state = runtime.set_demand_armed(msg["target"], msg["armed"])
     except KeyError:
+        _audit(connection, msg, "demand_rearm", "error",
+               error="not_found", detail=d_detail, runtime=runtime)
         _send_error(connection, msg["id"], "not_found", "Unknown demand target")
         return
+    _audit(connection, msg, "demand_rearm", "ok",
+           detail=d_detail, runtime=runtime)
     connection.send_result(msg["id"], state)
 
 
@@ -546,6 +671,7 @@ async def ws_storage_health(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/storage_reset",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("confirm"): str,
     }
 )
@@ -556,16 +682,22 @@ async def ws_storage_reset(hass: HomeAssistant, connection, msg) -> None:
     overwrites the on-disk file with the current (partial/empty) in-memory
     state. Requires the exact confirm token; the quarantine copy (if any)
     remains the recovery material."""
+    # Runtime resolved first (no early return): a refused reset attempt is
+    # audited whenever the entry is loaded; the error priority is unchanged
+    # (confirm_required still wins over entry_not_found).
+    runtime = _runtime(hass, msg["entry_id"])
     if msg.get("confirm") != "RESET-STORAGE":
+        _audit(connection, msg, "storage_reset", "error",
+               error="confirm_required", runtime=runtime)
         _send_error(
             connection, msg["id"], "confirm_required",
             "confirm must be exactly RESET-STORAGE",
         )
         return
-    runtime = _runtime(hass, msg["entry_id"])
     if runtime is None:
         _send_error(connection, msg["id"], "entry_not_found", "Unknown config entry")
         return
+    _audit(connection, msg, "storage_reset", "ok", runtime=runtime)
     connection.send_result(msg["id"], runtime.storage_reset())
 
 
@@ -612,7 +744,8 @@ async def ws_backup_download(hass: HomeAssistant, connection, msg) -> None:
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): f"{DOMAIN}/backup_now", vol.Required("entry_id"): str}
+    {vol.Required("type"): f"{DOMAIN}/backup_now", vol.Required("entry_id"): str,
+     vol.Optional("card_version"): str}
 )
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -626,8 +759,12 @@ async def ws_backup_now(hass: HomeAssistant, connection, msg) -> None:
         return
     result = await runtime.trigger_backup()
     if result is None:
+        _audit(connection, msg, "backup_now", "ok",
+               detail={"written": False, "reason": "degraded"}, runtime=runtime)
         connection.send_result(msg["id"], {"ok": False, "reason": "degraded"})
         return
+    _audit(connection, msg, "backup_now", "ok",
+           detail={"written": True, "kept": result.get("kept")}, runtime=runtime)
     connection.send_result(msg["id"], {"ok": True, **result})
 
 
@@ -635,6 +772,7 @@ async def ws_backup_now(hass: HomeAssistant, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/engine_restore",
         vol.Required("entry_id"): str,
+        vol.Optional("card_version"): str,
         vol.Required("payload"): dict,
     }
 )
@@ -653,6 +791,16 @@ async def ws_engine_restore(hass: HomeAssistant, connection, msg) -> None:
     try:
         result = await runtime.restore(msg["payload"])
     except ValueError as e:
+        _audit(connection, msg, "engine_restore", "error",
+               error="invalid_backup", runtime=runtime)
         _send_error(connection, msg["id"], "invalid_backup", f"備份檔無效：{e}")
         return
+    # Audit AFTER restore: the entry must land in the RESTORED file
+    # (restore replaced _file), so the restore itself stays on the record.
+    _audit(connection, msg, "engine_restore", "ok",
+           detail={"groups": result.get("groups"),
+                   "thresholds": result.get("thresholds"),
+                   "entity_groups": result.get("entity_groups"),
+                   "records": result.get("records")},
+           runtime=runtime)
     connection.send_result(msg["id"], result)

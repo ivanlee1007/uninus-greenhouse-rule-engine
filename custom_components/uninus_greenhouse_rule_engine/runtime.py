@@ -74,6 +74,7 @@ from .engine import (
 from .engine_runtime import (
     UnknownEntityGroupError,
     affected_groups,
+    build_op_record,
     build_record,
     build_test_hit,
     build_threshold_index,
@@ -96,6 +97,7 @@ from .engine_store import (
     EngineFile,
     EngineStore,
     GroupState,
+    append_op_record,
     append_record,
     parse_file,
 )
@@ -407,6 +409,45 @@ class RuleRuntime:
             "records": len(engine_file.records),
             "parse_issues": engine_file.parse_issues,
         }
+
+    def record_operation(self, connection, op: str, outcome: str, *,
+                         error: str = "", detail: dict | None = None,
+                         card_version: str = "") -> None:
+        """Append one operation-audit entry (v0.11.0) + a system_log line.
+
+        ``outcome`` is "ok" or "error" (``error`` = the WS error code on
+        failures — denials are evidence too). ``detail`` must stay small
+        and bounded (counts, names, ids) — never full rule JSON. The
+        operator is the WS connection's authenticated user (anonymous →
+        empty strings). Persistence rides the normal debounced save; the
+        ring trims itself (MAX_ENGINE_OPS). Auditing observes — it never
+        changes an operation's outcome and never raises into the handler.
+        """
+        user = getattr(connection, "user", None)
+        rec = build_op_record(
+            time.time(), op, outcome, error=error,
+            user_id=str(getattr(user, "id", "") or ""),
+            user_name=str(getattr(user, "name", "") or ""),
+            card_version=card_version, detail=detail,
+        )
+        try:
+            append_op_record(self._file.ops, rec)
+            self._schedule_save()
+        except Exception:
+            _LOGGER.warning("Operation-audit append failed (%s)", op,
+                            exc_info=True)
+            return
+        _LOGGER.info(
+            "Operation audit: %s outcome=%s error=%s user=%s card=%s detail=%s",
+            op, outcome, error or "-",
+            rec["user_name"] or rec["user_id"] or "anonymous",
+            card_version or "-", rec["detail"] or "-",
+        )
+
+    def ops_list(self, limit: int = 100) -> list:
+        """Newest-first operation-audit entries (v0.11.0 — the card's
+        資料 tab 操作稽核 section)."""
+        return list(reversed(self._file.ops))[: max(1, int(limit))]
 
     async def async_flush(self) -> None:
         """Persist the current file NOW (M4 lesson: flush before dropping

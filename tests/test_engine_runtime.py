@@ -713,5 +713,31 @@ class TestPreImportSnapshot(unittest.TestCase):
             self.assertEqual(fn(mode), expected, f"mode={mode!r}")
 
 
+class TestBuildOpRecord(unittest.TestCase):
+    """v0.11.0: pure shaping of one operation-audit entry."""
+
+    def test_full_shape(self):
+        fn = getattr(engine_runtime, "build_op_record", None)
+        self.assertIsNotNone(fn, "engine_runtime.build_op_record missing")
+        rec = fn(1234.5, "engine_import", "error", error="claim_conflict",
+                 user_id="u1", user_name="ivan", card_version="0.25.0",
+                 detail={"mode": "replace"})
+        self.assertEqual(rec, {
+            "ts": 1234.5, "op": "engine_import", "result": "error",
+            "error": "claim_conflict", "user_id": "u1", "user_name": "ivan",
+            "card_version": "0.25.0", "detail": {"mode": "replace"}})
+
+    def test_defaults_are_empty(self):
+        fn = getattr(engine_runtime, "build_op_record", None)
+        self.assertIsNotNone(fn, "engine_runtime.build_op_record missing")
+        rec = fn(1.0, "group_save", "ok")
+        self.assertEqual(rec["error"], "")
+        self.assertEqual(rec["user_id"], "")
+        self.assertEqual(rec["user_name"], "")
+        self.assertEqual(rec["card_version"], "")
+        self.assertEqual(rec["detail"], {})
+        self.assertEqual(rec["ts"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

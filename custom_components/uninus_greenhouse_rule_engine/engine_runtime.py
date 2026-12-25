@@ -514,3 +514,24 @@ def pre_import_snapshot(mode) -> bool:
     return str(mode or "replace") == "replace"
 
 
+def build_op_record(ts, op: str, result: str, *, error: str = "",
+                    user_id: str = "", user_name: str = "",
+                    card_version: str = "", detail: dict | None = None) -> dict:
+    """One operation-audit entry (v0.11.0) — pure shaping, no HA.
+
+    ``result`` is ``"ok"`` or ``"error"``; ``error`` carries the WS error
+    code on failures (the evidence: who TRIED what, and what happened).
+    ``detail`` must stay small and bounded (counts, names, ids) — never
+    full rule JSON (ring-size discipline, same as records)."""
+    return {
+        "ts": float(ts),
+        "op": str(op),
+        "result": str(result),
+        "error": str(error or ""),
+        "user_id": str(user_id or ""),
+        "user_name": str(user_name or ""),
+        "card_version": str(card_version or ""),
+        "detail": dict(detail or {}),
+    }
+
+

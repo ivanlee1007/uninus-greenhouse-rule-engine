@@ -72,11 +72,15 @@ except ImportError:  # flat import — unit tests exercise the pure functions
 
 _LOGGER = logging.getLogger(__name__)
 
-ENGINE_STORAGE_VERSION = 3
+ENGINE_STORAGE_VERSION = 4
 STORAGE_KEY_PREFIX = f"{DOMAIN}_store_"
 # Ring-buffer cap for hit records (the card's 紀錄 tab). Firing is
 # episode/cooldown-gated, so growth is slow; 200 records ≈ 60 KB.
 MAX_ENGINE_RECORDS = 200
+# Ring-buffer cap for the operation-audit ring (v0.11.0, the card's 資料
+# tab 操作稽核 section). Operator actions are far rarer than fires; 500
+# entries ≈ months-to-years of memory at typical edit rates.
+MAX_ENGINE_OPS = 500
 
 # Aggregation window (2026-12-22): a record whose content identity matches
 # the NEWEST identical record within this many seconds increments that
@@ -120,6 +124,11 @@ class EngineFile:
     thresholds: list = field(default_factory=list)
     runtime: dict = field(default_factory=dict)
     records: list = field(default_factory=list)
+    # v0.11.0: operation-audit ring — one entry per state-changing WS
+    # operation (who/when/what/result). Survives replace-import (the very
+    # operation being audited must not erase its evidence); restored from
+    # backups like records. Oldest-first, capped at MAX_ENGINE_OPS.
+    ops: list = field(default_factory=list)
     m8: dict = field(default_factory=lambda: {"imported": {}, "dismissed": []})
     # M2-E: shared-demand aggregates — target entity → {demand_on, armed,
     # members, suppressed_reported}. Leniently parsed like runtime rows.
@@ -269,6 +278,16 @@ def _parse_records(raw: Any) -> list[dict]:
     return [r for r in raw if isinstance(r, dict)]
 
 
+def _parse_ops(raw: Any) -> list[dict]:
+    """Operation-audit ring rows (v0.11.0) — lenient exactly like
+    ``_parse_records``: keep dict rows, drop anything else SILENTLY.
+    Audit data must never trip the degraded freeze (one corrupt ops row
+    cannot hold the whole engine hostage)."""
+    if not isinstance(raw, list):
+        return []
+    return [r for r in raw if isinstance(r, dict)]
+
+
 def _normalize_demand_row(raw: Any) -> dict | None:
     """One persisted demand row → canonical shape; None = drop the row.
 
@@ -363,7 +382,15 @@ def _migrate_2_to_3(data: dict) -> dict:
     return data
 
 
-STORAGE_MIGRATIONS: dict = {1: _migrate_1_to_2, 2: _migrate_2_to_3}
+def _migrate_3_to_4(data: dict) -> dict:
+    """v3 → v4 (v0.11.0): operation-audit ring section added."""
+    data.setdefault("ops", [])
+    data["version"] = 4
+    return data
+
+
+STORAGE_MIGRATIONS: dict = {1: _migrate_1_to_2, 2: _migrate_2_to_3,
+                            3: _migrate_3_to_4}
 
 
 def migrate_file(data: Any) -> dict:
@@ -408,6 +435,7 @@ def parse_file(data: Any) -> EngineFile:
         thresholds=_parse_thresholds(data.get("thresholds"), issues),
         runtime=_parse_runtime(data.get("runtime")),
         records=_parse_records(data.get("records")),
+        ops=_parse_ops(data.get("ops")),
         m8=_parse_m8(data.get("m8")),
         demands=_parse_demands(data.get("demands")),
         entity_groups=_parse_entity_groups(data.get("entity_groups")),
@@ -432,6 +460,7 @@ def serialize_file(engine_file: EngineFile) -> dict:
         "thresholds": [serialize_threshold(t) for t in engine_file.thresholds],
         "runtime": {rid: dict(row) for rid, row in engine_file.runtime.items()},
         "records": [dict(r) for r in engine_file.records],
+        "ops": [dict(r) for r in engine_file.ops],
         "m8": {
             "imported": dict(engine_file.m8.get("imported") or {}),
             "dismissed": list(engine_file.m8.get("dismissed") or []),
@@ -492,6 +521,21 @@ def append_record(records: list, record: dict,
     records.append(record)
     if len(records) > MAX_ENGINE_RECORDS:
         del records[: len(records) - MAX_ENGINE_RECORDS]
+    return record
+
+
+def append_op_record(ops: list, record: dict) -> dict:
+    """Append one operation-audit entry and trim to the ring cap (v0.11.0).
+
+    NO aggregation — deliberately unlike :func:`append_record`: every
+    attempt must survive as evidence, including failures (claim_conflict
+    denials) and identical repeats (double-clicks). Evidence that folds
+    itself away is no evidence (2026-12-25 production incident).
+    Oldest-first; cap ``MAX_ENGINE_OPS``.
+    """
+    ops.append(record)
+    if len(ops) > MAX_ENGINE_OPS:
+        del ops[: len(ops) - MAX_ENGINE_OPS]
     return record
 
 

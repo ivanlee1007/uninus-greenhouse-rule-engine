@@ -265,8 +265,57 @@ class TestConstants(unittest.TestCase):
     def test_version(self):
         # v2: the ``demands`` section (M2-E shared-demand aggregates);
         # v3: the ``entity_groups`` section (named action-side member
-        # lists). v1/v2 files parse leniently (missing section → {}).
-        self.assertEqual(ENGINE_STORAGE_VERSION, 3)
+        # lists); v4: the ``ops`` section (operation-audit ring,
+        # v0.11.0). Older files parse leniently (missing section → default).
+        self.assertEqual(ENGINE_STORAGE_VERSION, 4)
+
+
+class TestOpsRing(unittest.TestCase):
+    """v0.11.0 operation-audit ring: plain append + cap, NO aggregation
+    (every attempt — including failures and repeats — is evidence;
+    contrast ``append_record``'s repeat_count folding)."""
+
+    def test_append_trims_to_cap_keeping_newest(self):
+        cap = engine_store.MAX_ENGINE_OPS
+        ops = []
+        for i in range(cap + 10):
+            engine_store.append_op_record(
+                ops, {"ts": float(i), "op": "x", "result": "ok"})
+        self.assertEqual(len(ops), cap)
+        self.assertEqual(ops[0]["ts"], 10.0)
+        self.assertEqual(ops[-1]["ts"], float(cap + 9))
+
+    def test_identical_ops_are_not_aggregated(self):
+        ops = []
+        rec = {"ts": 1.0, "op": "thresholds_set_value", "result": "ok",
+               "detail": {"threshold_id": "t1", "value": 5.0}}
+        engine_store.append_op_record(ops, dict(rec))
+        engine_store.append_op_record(ops, dict(rec))
+        self.assertEqual(len(ops), 2)
+
+    def test_parse_keeps_dict_rows_only_never_degrades(self):
+        ef = engine_store.parse_file({"version": 4, "ops": [
+            {"ts": 1.0, "op": "x", "result": "ok"}, "junk", 42, None]})
+        self.assertEqual(len(ef.ops), 1)
+        self.assertEqual(ef.parse_issues, [])
+
+    def test_missing_ops_section_defaults_empty(self):
+        ef = engine_store.parse_file({"version": 4, "groups": {}})
+        self.assertEqual(ef.ops, [])
+
+    def test_v3_file_migrates_with_empty_ops(self):
+        ef = engine_store.parse_file({"version": 3, "groups": {}})
+        self.assertEqual(ef.version, 4)
+        self.assertEqual(ef.ops, [])
+
+    def test_serialize_roundtrip(self):
+        ef = engine_store.EngineFile(ops=[
+            {"ts": 1.0, "op": "engine_import", "result": "ok",
+             "detail": {"mode": "merge"}}])
+        data = engine_store.serialize_file(ef)
+        self.assertEqual(data["ops"], ef.ops)
+        back = engine_store.parse_file(data)
+        self.assertEqual(back.ops, ef.ops)
 
 
 class TestEntityGroups(unittest.TestCase):
