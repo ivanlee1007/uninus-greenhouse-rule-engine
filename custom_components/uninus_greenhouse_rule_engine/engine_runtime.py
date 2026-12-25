@@ -80,7 +80,8 @@ def runtime_views(runtime: dict) -> tuple:
 
 def evaluate_entry(groups, states, threshold_values, runtime: dict,
                    now: float, *, actuation_enabled: bool = True,
-                   apply_fire: bool = True, entity_groups=None) -> list:
+                   apply_fire: bool = True, entity_groups=None,
+                   attrs=None) -> list:
     """One entry-level evaluation pass over every enabled group.
 
     ``threshold_values`` is the already-resolved id → value map (see
@@ -105,7 +106,7 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
             group, states, threshold_values,
             actuation_enabled=actuation_enabled,
             prev=prev, duration_since=since, now=now, last_fired=last,
-            entity_groups=entity_groups,
+            entity_groups=entity_groups, attrs=attrs,
         )
         fires = apply_fire_policy(evaluation, runtime, now, fire=apply_fire)
         passes.append((group, evaluation, fires))

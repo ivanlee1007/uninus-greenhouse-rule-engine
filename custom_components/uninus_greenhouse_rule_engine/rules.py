@@ -60,6 +60,9 @@ class Condition:
       order-independent (normalized to min/max at evaluation).
     - ``state``: ``sensor`` state string eq/ne ``value`` (binary on/off,
       text sensors).
+    - ``attribute``: ``sensor``'s numeric ``attr``ibute (e.g. cover
+      position) vs a numeric target — v0.9.0 (2026-12-25 decision: numeric
+      targets only, threshold or literal; entity targets rejected).
     """
 
     kind: str
@@ -70,6 +73,9 @@ class Condition:
     high: Target | None = None
     zone: str = ""
     value: object = None
+    # Appended last: positional construction order of the historical fields
+    # stays untouched (same pattern as Action.group).
+    attr: str = ""
 
 
 @dataclass
@@ -321,6 +327,27 @@ def validate_condition(raw) -> Condition:
                 raise ValueError(f"band.{name} must be numeric")
         return Condition(kind="band", sensor=sensor, zone=zone,
                          low=low, high=high)
+    if kind == "attribute":
+        attr = str(raw.get("attr") or "").strip()
+        if not attr:
+            raise ValueError("attribute condition requires a non-empty attr")
+        if op not in RULE_OPS:
+            raise ValueError(f"condition.op must be one of {RULE_OPS}")
+        target = validate_target(raw.get("target"),
+                                 field_name="condition.target")
+        # Decision B (2026-12-25): numeric targets only — threshold or
+        # numeric literal. Entity targets resolve to STATE (often a string)
+        # and are meaningless against a numeric attribute in v1.
+        if target.entity:
+            raise ValueError(
+                "attribute condition target must be a threshold or a "
+                "numeric value (entity targets are not supported)"
+            )
+        if isinstance(target.value, str):
+            raise ValueError(
+                "attribute condition target value must be numeric")
+        return Condition(kind="attribute", sensor=sensor, attr=attr,
+                         op=op, target=target)
     # state
     if op not in STATE_OPS:
         raise ValueError(f"state condition op must be one of {STATE_OPS}")
@@ -607,6 +634,10 @@ def serialize_condition(condition: Condition) -> dict:
                 "zone": condition.zone,
                 "low": serialize_target(condition.low),
                 "high": serialize_target(condition.high)}
+    if condition.kind == "attribute":
+        return {"kind": "attribute", "sensor": condition.sensor,
+                "attr": condition.attr, "op": condition.op,
+                "target": serialize_target(condition.target)}
     return {"kind": "state", "sensor": condition.sensor,
             "op": condition.op, "value": condition.value}
 

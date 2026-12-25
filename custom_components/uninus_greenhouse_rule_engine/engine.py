@@ -126,8 +126,13 @@ def _snapshot(base: dict, current, matched: bool) -> dict:
     return snap
 
 
-def evaluate_condition(condition, states, thresholds):
-    """Evaluate one leaf condition. Returns (matched, [snapshot])."""
+def evaluate_condition(condition, states, thresholds, attrs=None):
+    """Evaluate one leaf condition. Returns (matched, [snapshot]).
+
+    ``attrs`` (v0.9.0) maps entity_id → attributes dict for the
+    ``attribute`` kind; None keeps every attribute condition unmatched
+    (fail-safe — a missing map must never invent a match).
+    """
     current = states.get(condition.sensor)
 
     if condition.kind == "compare":
@@ -196,6 +201,39 @@ def evaluate_condition(condition, states, thresholds):
         base["computed_zone"] = computed
         return matched, [_snapshot(base, current, matched)]
 
+    if condition.kind == "attribute":
+        # v0.9.0: compare the entity's numeric ATTRIBUTE (e.g. cover
+        # position) — the STATE is irrelevant here (a cover's "open"
+        # string never feeds this path). Missing attribute / non-numeric
+        # value / missing map all fail safe to no-match.
+        resolved = resolve_target(condition.target, states, thresholds)
+        attr_map = (attrs or {}).get(condition.sensor) or {}
+        raw_attr = attr_map.get(condition.attr)
+        base = {
+            "kind": "attribute",
+            "sensor": condition.sensor,
+            "attr": condition.attr,
+            "op": condition.op,
+            "target_kind": _target_kind(condition.target),
+            "target": serialize_target(condition.target),
+            "resolved": resolved,
+        }
+        if raw_attr is None or resolved is None or isinstance(resolved, str):
+            return False, [_snapshot(base, raw_attr, False)]
+        try:
+            cur = float(raw_attr)
+        except (TypeError, ValueError):
+            return False, [_snapshot(base, raw_attr, False)]
+        matched = {
+            "gt": cur > resolved,
+            "lt": cur < resolved,
+            "ge": cur >= resolved,
+            "le": cur <= resolved,
+            "eq": cur == resolved,
+            "ne": cur != resolved,
+        }[condition.op]
+        return matched, [_snapshot(base, raw_attr, matched)]
+
     # state
     base = {
         "kind": "state",
@@ -212,7 +250,7 @@ def evaluate_condition(condition, states, thresholds):
     return matched, [_snapshot(base, current, matched)]
 
 
-def evaluate_node(node, states, thresholds):
+def evaluate_node(node, states, thresholds, attrs=None):
     """Evaluate a condition tree node. Returns (matched, [leaf snapshots])."""
     if isinstance(node, ConditionGroup):
         if not node.children:
@@ -221,18 +259,18 @@ def evaluate_node(node, states, thresholds):
         results = []
         snapshots: list = []
         for child in node.children:
-            matched, snaps = evaluate_node(child, states, thresholds)
+            matched, snaps = evaluate_node(child, states, thresholds, attrs)
             results.append(matched)
             snapshots.extend(snaps)
         if node.logic == "all":
             return all(results), snapshots
         return any(results), snapshots
-    return evaluate_condition(node, states, thresholds)
+    return evaluate_condition(node, states, thresholds, attrs)
 
 
-def rule_level_match(rule, states, thresholds):
+def rule_level_match(rule, states, thresholds, attrs=None):
     """Level-trigger match of one rule's condition tree."""
-    return evaluate_node(rule.conditions, states, thresholds)
+    return evaluate_node(rule.conditions, states, thresholds, attrs)
 
 
 # --------------------------------------------------------------------------
@@ -344,7 +382,7 @@ def control_targets(rule, entity_groups=None) -> frozenset:
 
 def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
                    prev=None, duration_since=None, now=0.0,
-                   last_fired=None, entity_groups=None):
+                   last_fired=None, entity_groups=None, attrs=None):
     """One evaluation pass over a group's ordered rule chain.
 
     ``prev`` maps rule_id → last level-match (edge history); ``duration_since``
@@ -374,7 +412,7 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
     for rule in group.rules:
         if not rule.enabled:
             continue
-        level_matched, snaps = rule_level_match(rule, states, thresholds)
+        level_matched, snaps = rule_level_match(rule, states, thresholds, attrs)
         levels[rule.id] = level_matched
 
         is_edge = rule.trigger == "edge"

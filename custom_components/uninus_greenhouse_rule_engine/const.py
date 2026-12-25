@@ -10,7 +10,7 @@ ENGINE_FORMAT = f"{DOMAIN}.rules"
 ENGINE_VERSION = 1
 
 # --- Condition model ---------------------------------------------------------
-CONDITION_KINDS = ("compare", "band", "state")
+CONDITION_KINDS = ("compare", "band", "state", "attribute")
 RULE_OPS = ("gt", "lt", "ge", "le", "eq", "ne")
 STATE_OPS = ("eq", "ne")
 RULE_LOGIC = ("all", "any")

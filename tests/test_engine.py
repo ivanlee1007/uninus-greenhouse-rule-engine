@@ -830,5 +830,125 @@ class TestEdgeDurationInvariant(unittest.TestCase):
         self.assertEqual(r.duration_seconds, 0.0)
 
 
+# ---- v0.9.0: attribute conditions (cover position etc.) ----
+
+def attr_raw(sensor="cover.x", attr="position", op="lt", value=50.0,
+             threshold_id="", entity=""):
+    if threshold_id:
+        target = {"threshold_id": threshold_id}
+    elif entity:
+        target = {"entity": entity}
+    else:
+        target = {"value": value}
+    return {"kind": "attribute", "sensor": sensor, "attr": attr,
+            "op": op, "target": target}
+
+
+class TestAttributeCondition(unittest.TestCase):
+    """v0.9.0: numeric-attribute conditions (decision B: threshold/literal
+    numeric targets only; a missing attribute fails safe to no-match)."""
+
+    def test_validation_accepts_numeric_targets(self):
+        c = validate_condition(attr_raw())
+        self.assertEqual(c.kind, "attribute")
+        self.assertEqual(c.attr, "position")
+        c2 = validate_condition(attr_raw(value=0, threshold_id="th"))
+        self.assertEqual(c2.target.threshold_id, "th")
+
+    def test_validation_rejections(self):
+        with self.assertRaises(ValueError):
+            validate_condition(attr_raw(attr=""))
+        with self.assertRaises(ValueError):  # decision B: no entity targets
+            validate_condition(attr_raw(entity="number.x"))
+        with self.assertRaises(ValueError):  # numeric targets only
+            validate_condition(attr_raw(value="50"))
+        with self.assertRaises(ValueError):
+            validate_condition(attr_raw(op="besides"))
+
+    def test_eval_numeric_attribute(self):
+        c = validate_condition(attr_raw(op="lt", value=50.0))
+        states = {"cover.x": "open"}
+        matched, snaps = evaluate_condition(
+            c, states, {}, {"cover.x": {"position": 30}})
+        self.assertTrue(matched)
+        self.assertEqual(snaps[0]["current"], 30)
+        self.assertEqual(snaps[0]["attr"], "position")
+        self.assertFalse(evaluate_condition(
+            c, states, {}, {"cover.x": {"position": 80}})[0])
+        c_ge = validate_condition(attr_raw(op="ge", value=50.0))
+        self.assertTrue(evaluate_condition(
+            c_ge, states, {}, {"cover.x": {"position": 50}})[0])
+
+    def test_missing_or_non_numeric_fails_safe(self):
+        c = validate_condition(attr_raw(op="lt", value=50.0))
+        states = {"cover.x": "open"}
+        self.assertFalse(evaluate_condition(c, states, {})[0])
+        self.assertFalse(evaluate_condition(c, states, {}, {})[0])
+        self.assertFalse(evaluate_condition(c, states, {}, {"cover.x": {}})[0])
+        self.assertFalse(evaluate_condition(
+            c, states, {}, {"cover.x": {"position": None}})[0])
+        self.assertFalse(evaluate_condition(
+            c, states, {}, {"cover.x": {"position": "half"}})[0])
+        self.assertFalse(evaluate_condition(
+            c, states, {}, {"other.x": {"position": 10}})[0])
+
+    def test_state_string_is_irrelevant(self):
+        # A cover's STATE never feeds the attribute path.
+        c = validate_condition(attr_raw(op="lt", value=50.0))
+        attrs = {"cover.x": {"position": 30}}
+        for st in ("open", "closed", "opening", "closing", None):
+            matched, _ = evaluate_condition(c, {"cover.x": st}, {}, attrs)
+            self.assertTrue(matched, st)
+
+    def test_threshold_resolution(self):
+        c = validate_condition(attr_raw(op="lt", threshold_id="th"))
+        states = {"cover.x": "open"}
+        attrs = {"cover.x": {"position": 30}}
+        self.assertTrue(evaluate_condition(c, states, {"th": 50.0}, attrs)[0])
+        self.assertFalse(evaluate_condition(c, states, {"th": 10.0}, attrs)[0])
+        self.assertFalse(evaluate_condition(c, states, {}, attrs)[0])
+
+    def test_serialize_roundtrip(self):
+        c = validate_condition(attr_raw())
+        raw = rules.serialize_condition(c)
+        self.assertEqual(raw["kind"], "attribute")
+        self.assertEqual(raw["attr"], "position")
+        self.assertEqual(raw["target"]["value"], 50.0)
+        c2 = validate_condition(raw)
+        self.assertEqual((c2.kind, c2.attr, c2.op), (c.kind, c.attr, c.op))
+
+    def test_tree_plumbs_attrs(self):
+        rule = mk_rule(conditions=[attr_raw(op="lt", value=50.0)])
+        states = {"cover.x": "open"}
+        attrs = {"cover.x": {"position": 30}}
+        matched, _ = rule_level_match(rule, states, {}, attrs)
+        self.assertTrue(matched)
+        self.assertFalse(rule_level_match(rule, states, {})[0])
+        # nested group, any-logic: the attribute match alone qualifies
+        rule2 = mk_rule(conditions=grp_raw(
+            grp_raw(attr_raw(op="lt", value=50.0)),
+            cond_raw(sensor="sensor.x", op="gt", value=10.0),
+            logic="any"))
+        matched2, _ = rule_level_match(
+            rule2, {"cover.x": "open", "sensor.x": "5"}, {}, attrs)
+        self.assertTrue(matched2)
+
+    def test_group_sensors_includes_attribute_sensor(self):
+        rule = mk_rule(conditions=[attr_raw(sensor="cover.z", op="lt", value=1)])
+        g = validate_group({"id": "g", "name": "G", "rules": [rule]})
+        self.assertIn("cover.z", group_sensors(g))
+
+    def test_evaluate_group_end_to_end(self):
+        rule = mk_rule(id="r_att", conditions=[
+            attr_raw(sensor="cover.x", op="lt", value=50.0)],
+            actions=[{"kind": "fire_event", "event_type": "e"}])
+        g = validate_group({"id": "g", "name": "G", "rules": [rule]})
+        ev = evaluate_group(g, {"cover.x": "open"}, {},
+                            attrs={"cover.x": {"position": 30}})
+        self.assertEqual(len(ev.hits), 1)
+        ev2 = evaluate_group(g, {"cover.x": "open"}, {})
+        self.assertEqual(len(ev2.hits), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -439,6 +439,17 @@ class RuleRuntime:
             states[entity] = state.state if state is not None else None
         return states
 
+    def _collect_attributes(self) -> dict:
+        """entity_id → attributes dict for the attribute condition kind
+        (v0.9.0). Same watch set as _collect_states; missing entities are
+        simply absent (evaluation fails safe to no-match)."""
+        attrs: dict = {}
+        for entity in self.referenced_entities():
+            state = self._hass.states.get(entity)
+            if state is not None:
+                attrs[entity] = state.attributes or {}
+        return attrs
+
     def _threshold_values(self, states: dict) -> dict:
         return resolve_threshold_values(self._file.thresholds, states)
 
@@ -449,6 +460,7 @@ class RuleRuntime:
         Returns the list of ``(group, evaluation, fires)`` passes.
         """
         states = self._collect_states()
+        attrs = self._collect_attributes()
         threshold_values = self._threshold_values(states)
         now = time.time()
         groups = self.groups
@@ -457,7 +469,7 @@ class RuleRuntime:
         passes = evaluate_entry(
             groups, states, threshold_values, self._file.runtime, now,
             actuation_enabled=self.actuation_enabled, apply_fire=execute,
-            entity_groups=self._file.entity_groups,
+            entity_groups=self._file.entity_groups, attrs=attrs,
         )
         side_effects = False
         for group, evaluation, fires in passes:
@@ -657,7 +669,8 @@ class RuleRuntime:
             return False, [], row
         states = self._collect_states()
         matched, snaps = rule_level_match(
-            rule, states, self._threshold_values(states)
+            rule, states, self._threshold_values(states),
+            self._collect_attributes(),
         )
         return matched, [dict(s) for s in snaps], row
 
@@ -668,12 +681,13 @@ class RuleRuntime:
             return None
         group = group_from_state(gs)
         states = self._collect_states()
+        attrs = self._collect_attributes()
         threshold_values = self._threshold_values(states)
         rules = []
         matched_count = 0
         enabled_count = 0
         for rule in group.rules:
-            matched, _ = rule_level_match(rule, states, threshold_values)
+            matched, _ = rule_level_match(rule, states, threshold_values, attrs)
             row = self._file.runtime.get(rule.id) or {}
             if rule.enabled:
                 enabled_count += 1
@@ -967,7 +981,8 @@ class RuleRuntime:
         now = time.time()
         states = self._collect_states()
         threshold_values = self._threshold_values(states)
-        _matched, snaps = rule_level_match(rule, states, threshold_values)
+        _matched, snaps = rule_level_match(
+            rule, states, threshold_values, self._collect_attributes())
         hit = build_test_hit(rule, snaps)
         record: dict = {"actions": []}
         test_id = new_id()
@@ -1184,6 +1199,7 @@ class RuleRuntime:
         """Serialized groups + per-rule runtime rows + live matched flags —
         everything the rule editor needs in one round-trip."""
         states = self._collect_states()
+        attrs = self._collect_attributes()
         threshold_values = self._threshold_values(states)
         out = []
         for gs in self._file.groups.values():
@@ -1195,7 +1211,7 @@ class RuleRuntime:
                 runtime[rule.id] = dict(
                     self._file.runtime.get(rule.id) or {}
                 )
-                level, _ = rule_level_match(rule, states, threshold_values)
+                level, _ = rule_level_match(rule, states, threshold_values, attrs)
                 matched[rule.id] = level
             payload["runtime"] = runtime
             payload["matched"] = matched
