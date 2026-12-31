@@ -7,10 +7,10 @@ storage write with no registry race.
 
 The options flow carries the D5 switch (``actuation_enabled``, default OFF)
 and the v0.13.0 state-aware re-assertion switch (``reassert_enabled``,
-default ON). M1 is the read path — the option is stored and surfaced but
-gates nothing until M2's executor lands. Saving ALWAYS writes the keys so
-switching back off actually clears a previous on (the rc OptionsFlow
-lesson).
+default OFF since v0.14.0). M1 is the read path — the option is stored and
+surfaced but gates nothing until M2's executor lands. Saving ALWAYS writes
+the keys so switching back off actually clears a previous on (the rc
+OptionsFlow lesson).
 """
 from __future__ import annotations
 
@@ -79,10 +79,11 @@ class RuleEngineOptionsFlow(OptionsFlow):
             new_options[CONF_ACTUATION_ENABLED] = bool(
                 user_input.get(CONF_ACTUATION_ENABLED, False)
             )
-            # v0.13.0 state-aware re-assertion — default ON: a partial save
-            # that omits the key must never silently switch it off.
+            # v0.13.0 state-aware re-assertion — product default OFF since
+            # v0.14.0: a partial save that omits the key falls back to the
+            # product default (same discipline as D5), never silently ON.
             new_options[CONF_REASSERT_ENABLED] = bool(
-                user_input.get(CONF_REASSERT_ENABLED, True)
+                user_input.get(CONF_REASSERT_ENABLED, False)
             )
             # v0.5.0 auto-backup options — clamped server-side (the box-mode
             # number widget accepts out-of-range typing).
@@ -111,7 +112,7 @@ class RuleEngineOptionsFlow(OptionsFlow):
             ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_REASSERT_ENABLED,
-                default=bool(current.get(CONF_REASSERT_ENABLED, True)),
+                default=bool(current.get(CONF_REASSERT_ENABLED, False)),
             ): selector.BooleanSelector(),
             vol.Optional(
                 CONF_BACKUP_ENABLED,

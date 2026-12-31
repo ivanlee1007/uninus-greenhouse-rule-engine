@@ -15,9 +15,9 @@ module is the thin Home Assistant shell that drives them:
 - fire side effects (M1 READ PATH): ring-buffer record + ``rule_fired`` bus
   event + entity refresh. No device is ever driven — that is M2, behind the
   D5 switch (``actuation_enabled`` entry option, default OFF); state-aware
-  re-assertion (``reassert_enabled`` entry option, default ON — v0.13.0)
-  lets a latched rule re-fire when its drive target sits in the settled
-  wrong state;
+  re-assertion (``reassert_enabled`` entry option, default OFF since
+  v0.14.0 — opt-in during the dual-control transition) lets a latched rule
+  re-fire when its drive target sits in the settled wrong state;
 - config mutations (group/rule/threshold save/delete, threshold value write,
   dry run, export/import) for the WS surface, each atomic (validate first,
   mutate second);
@@ -253,16 +253,17 @@ class RuleRuntime:
 
     @property
     def reassert_enabled(self) -> bool:
-        """State-aware re-assertion (entry option, default ON — v0.13.0).
+        """State-aware re-assertion (entry option, default OFF — v0.14.0;
+        v0.13.0 shipped default ON).
 
         When a control rule's condition keeps matching but its drive target
         sits in the settled wrong state (manual/legacy intervention), the
         engine may re-fire that rule — gated by its own duration/cooldown —
-        to restore the rule's intent. OFF restores the v0.12.0
-        episode-latch behavior exactly.
+        to restore the rule's intent. OFF (the default) restores the
+        v0.12.0 episode-latch behavior exactly.
         """
         return bool(
-            (self._entry.options or {}).get(CONF_REASSERT_ENABLED, True)
+            (self._entry.options or {}).get(CONF_REASSERT_ENABLED, False)
         )
 
     # ------------------------------------------------- auto-backup (v0.5.0)

@@ -104,11 +104,13 @@ DEFAULT_NAME = "溫室規則引擎"
 # entry options, default OFF. M1 is the read path — the option is read and
 # surfaced but gates nothing until M2's executor lands.
 CONF_ACTUATION_ENABLED = "actuation_enabled"
-# State-aware re-assertion (v0.13.0): entry option, default ON. When a
-# control rule's condition keeps matching but its drive target sits in the
-# settled WRONG state (manual/legacy intervention), the engine may re-fire
-# that rule — gated by its own duration/cooldown — to restore the rule's
-# intent. OFF restores the v0.12.0 episode-latch behavior exactly.
+# State-aware re-assertion: entry option, default OFF since v0.14.0 (user
+# decision 2026-12-31 — the assertive behaviour is opt-in during the
+# dual-control transition; v0.13.0 shipped default ON). When a control
+# rule's condition keeps matching but its drive target sits in the settled
+# WRONG state (manual/legacy intervention), the engine may re-fire that
+# rule — gated by its own duration/cooldown — to restore the rule's intent.
+# OFF restores the v0.12.0 episode-latch behavior exactly.
 CONF_REASSERT_ENABLED = "reassert_enabled"
 
 # Auto-backup (v0.5.0): periodic full-file snapshots of the engine storage

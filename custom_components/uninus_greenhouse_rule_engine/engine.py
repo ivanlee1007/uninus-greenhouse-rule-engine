@@ -37,7 +37,7 @@ Safety invariants (M8 parity, carried over):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 try:  # package import (runtime)
     from .const import (
@@ -71,6 +71,8 @@ class RuleHit:
     shadowed: bool = False
     snapshots: tuple = ()
     reassert: bool = False   # v0.13.0: drive target settled in wrong state
+    reasserted: bool = False  # v0.14.0: THIS fire was a re-assertion (latch
+                              # bypassed) — marks the record, not the target
 
 
 @dataclass(frozen=True)
@@ -621,7 +623,9 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
     wrong state (``hit.reassert``) fires again — an ordinary fire bounded
     by the same duration/cooldown/firewall gates, so a manual or legacy
     intervention gets undone once the cooldown expires instead of
-    permanently defeating the rule. ``runtime`` maps rule_id →
+    permanently defeating the rule. A re-assertion fire is marked on the
+    hit (``reasserted``, v0.14.0) so the audit record can tell it apart
+    from a first fire. ``runtime`` maps rule_id →
     the row from :func:`new_runtime_entry` (created on demand); rows for
     rules absent from this evaluation are left untouched (stale ids are
     pruned by the caller). Mutates ``runtime`` in place — the runtime
@@ -654,10 +658,13 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
         if rt["fired_episode"] and not hit.reassert:
             continue                      # once per episode — v0.13.0: a
                                           # diverged-target hit re-asserts
+        reasserted = rt["fired_episode"]  # past the latch branch, True here
+                                          # means THIS fire bypassed it —
+                                          # v0.14.0 marks the record
         rt["fired_episode"] = True
         rt["last_fired"] = now
         rt["fired_count"] = int(rt.get("fired_count", 0)) + 1
-        fires.append(hit)
+        fires.append(replace(hit, reasserted=True) if reasserted else hit)
     # --- Opposing-fire episode reset (v0.12.0) --------------------------------
     # Every rival whose episode was just interrupted by a FIRED opposite-
     # polarity closer gets a FULL episode reset (since cleared, fired_episode

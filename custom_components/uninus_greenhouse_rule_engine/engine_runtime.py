@@ -205,8 +205,29 @@ def build_record(group, hit: RuleHit, now: float,
     result behind the D5 gate. Cooldown-suppressed hits (plan §稽核: every
     hit lands in the ring buffer, M8 parity) carry an empty action list —
     nothing was attempted.
+
+    v0.14.0 record categories (``record_kind``): every ring-buffer record
+    carries its deviation class from a normal fire — "cooldown_skip"
+    (suppressed hit), "reassert" (state-aware re-assertion fire, v0.13.0:
+    the latch was bypassed because the drive target sat in the settled
+    wrong state), "gated" (control fire that D5 / auto_master turned
+    record-only — the actions keep their ``record-only`` status), or
+    "fire" (plain). The max-runtime CUTOFF class stays structural (the
+    executor appends ``cutoff`` to the stored record after dispatch — not
+    visible at build time); the card's recordKind() merges all three
+    sources. ``record_kind`` participates in the aggregation identity — a
+    re-assertion or gated record never folds into a normal fire of
+    otherwise identical content (the v0.7.2 lesson, one notch wider).
     """
     row = runtime_row or {}
+    if cooldown_skipped:
+        record_kind = "cooldown_skip"
+    elif getattr(hit, "reasserted", False):
+        record_kind = "reassert"
+    elif hit.lane == "control" and not hit.actionable:
+        record_kind = "gated"
+    else:
+        record_kind = "fire"
     actions = [] if cooldown_skipped else [
         {"kind": a.kind, "target": a.target, "status": "record-only"}
         for a in hit.rule.actions
@@ -220,6 +241,7 @@ def build_record(group, hit: RuleHit, now: float,
         "lane": hit.lane,
         "edge": hit.edge,
         "cooldown_skipped": cooldown_skipped,
+        "record_kind": record_kind,
         "conditions": [dict(s) for s in hit.snapshots],
         "actions": actions,
         "fired_count": int(row.get("fired_count", 0)),

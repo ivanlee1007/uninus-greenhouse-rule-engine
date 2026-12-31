@@ -24,7 +24,7 @@ from engine_runtime import (
     resolve_threshold_values, runtime_views,
     serialize_hit, structural_faults, suppressed_hits,
 )
-from engine_store import GroupState
+from engine_store import GroupState, append_record
 from rules import ThresholdItem, validate_group, validate_rule
 
 
@@ -761,6 +761,72 @@ class TestBuildOpRecord(unittest.TestCase):
         self.assertEqual(rec["card_version"], "")
         self.assertEqual(rec["detail"], {})
         self.assertEqual(rec["ts"], 1.0)
+
+
+class TestRecordKind(unittest.TestCase):
+    """v0.14.0 — every ring-buffer record carries its deviation class:
+    fire / reassert / gated / cooldown_skip (cutoff stays structural —
+    the executor appends it to the stored record after dispatch)."""
+
+    def _group(self):
+        rule = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.x", value=10.0)),
+                       actions=CONTROL_ACTIONS, cooldown=0, id="r1")
+        return mk_group([rule])
+
+    def _fire(self, group, states, runtime, now, **evkw):
+        _, _, fires = evaluate_entry([group], states, {}, runtime, now, **evkw)[0]
+        return [build_record(group, h, now, runtime.get(h.rule.id))
+                for h in fires]
+
+    def test_kinds_fire_reassert_gated_cooldown(self):
+        g = self._group()
+        rt: dict = {}
+        # plain fire — target consistent with cover_close ("closed")
+        recs = self._fire(g, {"sensor.x": "40", "cover.north": "closed"},
+                          rt, 1000.0)
+        self.assertEqual([r["record_kind"] for r in recs], ["fire"])
+        # target manually opened → the re-assertion fire is marked
+        recs = self._fire(g, {"sensor.x": "40", "cover.north": "open"},
+                          rt, 1100.0)
+        self.assertEqual([r["record_kind"] for r in recs], ["reassert"])
+        # D5 off → the control fire stays record-only → "gated"
+        g2 = self._group()
+        rt2: dict = {}
+        recs = self._fire(g2, {"sensor.x": "40", "cover.north": "closed"},
+                          rt2, 1000.0, actuation_enabled=False)
+        self.assertEqual([r["record_kind"] for r in recs], ["gated"])
+        # a suppressed hit carries its own kind
+        sup = build_record(g, RuleHit(rule=g.rules[0]), 1200.0, {},
+                           cooldown_skipped=True)
+        self.assertEqual(sup["record_kind"], "cooldown_skip")
+
+    def test_first_fire_diverged_is_plain_fire(self):
+        # divergence alone does NOT mark a record — only a latch bypass does
+        g = self._group()
+        rt: dict = {}
+        recs = self._fire(g, {"sensor.x": "40", "cover.north": "open"},
+                          rt, 1000.0)
+        self.assertEqual([r["record_kind"] for r in recs], ["fire"])
+        self.assertTrue(rt["r1"]["fired_episode"])
+
+    def test_aggregation_never_folds_across_kinds(self):
+        g = self._group()
+        base = {"ts": 1000.0, "group_id": g.id, "group": g.name,
+                "rule_id": g.rules[0].id, "rule": g.rules[0].name,
+                "lane": "control", "edge": False, "cooldown_skipped": False,
+                "conditions": [], "actions": [], "fired_count": 1}
+        records: list = []
+        # append_record appends in place AND returns the stored entry —
+        # wrapping it in records.append() would double-append
+        append_record(records, dict(base, record_kind="fire"))
+        # different kind, everything else identical → separate entries
+        append_record(records, dict(base, record_kind="reassert", fired_count=2))
+        self.assertEqual(len(records), 2)
+        # same kind + content within the window → folds (repeat_count)
+        stored = append_record(
+            records, dict(base, record_kind="reassert", fired_count=3))
+        self.assertEqual(len(records), 2)
+        self.assertEqual(stored["repeat_count"], 2)
 
 
 if __name__ == "__main__":
