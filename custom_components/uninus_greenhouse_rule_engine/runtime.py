@@ -14,7 +14,10 @@ module is the thin Home Assistant shell that drives them:
   elapse between events, and reaps user-deleted entities;
 - fire side effects (M1 READ PATH): ring-buffer record + ``rule_fired`` bus
   event + entity refresh. No device is ever driven — that is M2, behind the
-  D5 switch (``actuation_enabled`` entry option, default OFF);
+  D5 switch (``actuation_enabled`` entry option, default OFF); state-aware
+  re-assertion (``reassert_enabled`` entry option, default ON — v0.13.0)
+  lets a latched rule re-fire when its drive target sits in the settled
+  wrong state;
 - config mutations (group/rule/threshold save/delete, threshold value write,
   dry run, export/import) for the WS surface, each atomic (validate first,
   mutate second);
@@ -55,6 +58,7 @@ from .const import (
     CONF_BACKUP_ENABLED,
     CONF_BACKUP_INTERVAL_MINUTES,
     CONF_BACKUP_KEEP,
+    CONF_REASSERT_ENABLED,
     DEFAULT_BACKUP_DIR,
     DEFAULT_BACKUP_INTERVAL_MINUTES,
     DEFAULT_BACKUP_KEEP,
@@ -66,6 +70,7 @@ from .const import (
 )
 from .engine import (
     build_sensor_index,
+    control_targets,
     evaluate_group,
     group_sensors,
     new_runtime_entry,
@@ -246,6 +251,20 @@ class RuleRuntime:
         """D5 (entry option, default OFF). M1 surfaces it; M2 gates with it."""
         return bool((self._entry.options or {}).get(CONF_ACTUATION_ENABLED, False))
 
+    @property
+    def reassert_enabled(self) -> bool:
+        """State-aware re-assertion (entry option, default ON — v0.13.0).
+
+        When a control rule's condition keeps matching but its drive target
+        sits in the settled wrong state (manual/legacy intervention), the
+        engine may re-fire that rule — gated by its own duration/cooldown —
+        to restore the rule's intent. OFF restores the v0.12.0
+        episode-latch behavior exactly.
+        """
+        return bool(
+            (self._entry.options or {}).get(CONF_REASSERT_ENABLED, True)
+        )
+
     # ------------------------------------------------- auto-backup (v0.5.0)
     @property
     def backup_enabled(self) -> bool:
@@ -314,12 +333,16 @@ class RuleRuntime:
         }
 
     def referenced_entities(self) -> set:
-        """Every entity the shell watches: condition sensors + entity targets
-        of all groups, plus every threshold surface that carries an entity id
-        (engine-owned exports AND rollup-causal-adopted ones)."""
+        """Every entity the shell watches: condition sensors + the drive
+        targets of every rule (entity-group actions expanded to members —
+        v0.13.0 re-assertion reads their settled states), plus every
+        threshold surface that carries an entity id (engine-owned exports
+        AND rollup-causal-adopted ones)."""
         refs: set = set()
         for group in self.groups:
             refs |= group_sensors(group)
+            for rule in group.rules:
+                refs |= control_targets(rule, self._file.entity_groups)
         for item in self._file.thresholds:
             if item.entity_id:
                 refs.add(item.entity_id)
@@ -512,6 +535,7 @@ class RuleRuntime:
             groups, states, threshold_values, self._file.runtime, now,
             actuation_enabled=self.actuation_enabled, apply_fire=execute,
             entity_groups=self._file.entity_groups, attrs=attrs,
+            reassert_enabled=self.reassert_enabled,
         )
         side_effects = False
         for group, evaluation, fires in passes:
@@ -757,6 +781,7 @@ class RuleRuntime:
             "referenced_sensors": sorted(group_sensors(group)),
             "faults": self.faults_for(group.id),
             "actuation_enabled": self.actuation_enabled,
+            "reassert_enabled": self.reassert_enabled,
         }
 
     def faults_for(self, group_id: str) -> list:
@@ -979,6 +1004,7 @@ class RuleRuntime:
             prev=prev, duration_since=since, last_fired=last,
             now=time.time(),
             entity_groups=self._file.entity_groups,
+            reassert_enabled=self.reassert_enabled,
         )
         return {
             "group_id": group.id,

@@ -105,6 +105,30 @@ class TestEvaluateEntry(unittest.TestCase):
                                       runtime, 1010.0)[0]
         self.assertEqual(fires2, [])
 
+    def test_reassert_entry_option_passthrough(self):
+        # CONTROL_ACTIONS = cover_close → cover.north; the state map carries it
+        rule = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.x", value=10.0)),
+                       actions=CONTROL_ACTIONS, cooldown=0, id="r1")
+        group = mk_group([rule])
+        runtime: dict = {}
+        evaluate_entry([group], {"sensor.x": "40", "cover.north": "closed"},
+                       {}, runtime, 1000.0)
+        self.assertEqual(runtime["r1"]["fired_count"], 1)
+        # target settled in the WRONG state (manually opened): the default ON
+        # re-asserts the latched rule
+        _, _, fires = evaluate_entry(
+            [group], {"sensor.x": "40", "cover.north": "open"},
+            {}, runtime, 1010.0)[0]
+        self.assertEqual([h.rule.id for h in fires], ["r1"])
+        # option OFF: the same divergence stays silent (v0.12.0 behavior)
+        runtime2: dict = {}
+        evaluate_entry([group], {"sensor.x": "40", "cover.north": "closed"},
+                       {}, runtime2, 1000.0)
+        _, _, fires = evaluate_entry(
+            [group], {"sensor.x": "40", "cover.north": "open"},
+            {}, runtime2, 1010.0, reassert_enabled=False)[0]
+        self.assertEqual(fires, [])
+
     def test_control_shadow_second_rule_never_fires(self):
         r1 = mk_rule(conditions=grp_raw(cond_raw(sensor="sensor.a", value=10.0)),
                      actions=CONTROL_ACTIONS, id="r1")

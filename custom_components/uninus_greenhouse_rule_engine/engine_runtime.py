@@ -81,7 +81,7 @@ def runtime_views(runtime: dict) -> tuple:
 def evaluate_entry(groups, states, threshold_values, runtime: dict,
                    now: float, *, actuation_enabled: bool = True,
                    apply_fire: bool = True, entity_groups=None,
-                   attrs=None) -> list:
+                   attrs=None, reassert_enabled: bool = True) -> list:
     """One entry-level evaluation pass over every enabled group.
 
     ``threshold_values`` is the already-resolved id → value map (see
@@ -95,7 +95,9 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
 
     ``apply_fire=False`` is the config-refresh path: bookkeeping syncs
     (prev/since) but nothing fires and no counters move — M8 parity
-    (config changes must never surprise-fire).
+    (config changes must never surprise-fire). ``reassert_enabled``
+    (v0.13.0) is the entry-option switch for the state-aware re-assertion
+    check, forwarded to :func:`evaluate_group` (default True).
     """
     prev, since, last = runtime_views(runtime)
     passes: list = []
@@ -107,6 +109,7 @@ def evaluate_entry(groups, states, threshold_values, runtime: dict,
             actuation_enabled=actuation_enabled,
             prev=prev, duration_since=since, now=now, last_fired=last,
             entity_groups=entity_groups, attrs=attrs,
+            reassert_enabled=reassert_enabled,
         )
         fires = apply_fire_policy(evaluation, runtime, now, fire=apply_fire)
         passes.append((group, evaluation, fires))

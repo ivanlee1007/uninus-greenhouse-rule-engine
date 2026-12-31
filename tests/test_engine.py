@@ -22,7 +22,7 @@ from engine import (
     apply_fire_policy, build_sensor_index, cooldown_expired,
     duration_qualified, edge_fires, evaluate_condition, evaluate_group,
     evaluate_node, group_sensors, new_runtime_entry, resolve_target,
-    rule_level_match,
+    rule_level_match, targets_diverged,
 )
 from rules import (
     Condition, ConditionGroup, Target,
@@ -1222,6 +1222,215 @@ class TestOpposingFireEpisodeReset(unittest.TestCase):
         ev, fires = self._run(rt, g, {"sensor.h3": "50", "sensor.rain": "下雨中"},
                               1300.0)
         self.assertEqual([h.rule.id for h in fires], ["r_close"])  # re-asserts
+
+
+class TestStateAwareReassertion(unittest.TestCase):
+    """v0.13.0 — a latched control rule whose drive target sits in the
+    settled WRONG state re-asserts (an ordinary fire bounded by the same
+    duration/cooldown/firewall gates), so a manual or legacy intervention
+    does not permanently defeat the rule's intent."""
+
+    def _run(self, runtime, group, states, now, eg=None, **evkw):
+        prev = {rid: rt.get("prev") for rid, rt in runtime.items()}
+        since = {rid: rt.get("since") for rid, rt in runtime.items()}
+        last = {rid: rt.get("last_fired") for rid, rt in runtime.items()}
+        ev = evaluate_group(group, states, {}, prev=prev, duration_since=since,
+                            now=now, last_fired=last, entity_groups=eg, **evkw)
+        return ev, apply_fire_policy(ev, runtime, now)
+
+    def _open_rule(self, rid="r_open", kind="cover_open", target="cover.a",
+                   cooldown=0, duration=0, group=""):
+        action = {"kind": kind}
+        if group:
+            action["group"] = group
+        else:
+            action["target"] = target
+        return mk_rule(id=rid, cooldown=cooldown, duration_seconds=duration,
+                       conditions=grp_raw(
+                           cond_raw(sensor="sensor.t", op="gt", value=29.0)),
+                       actions=[action])
+
+    def test_latched_rule_reasserts_when_diverged(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule()]})
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "open"},
+                             1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # normal fire
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "open"},
+                             1010.0)
+        self.assertEqual(fires, [])                               # consistent
+        ev, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "closed"},
+                              1020.0)
+        self.assertTrue(ev.hits[0].reassert)                      # diverged
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # re-asserted
+        self.assertEqual(rt["r_open"]["fired_count"], 2)
+        self.assertEqual(rt["r_open"]["last_fired"], 1020.0)
+
+    def test_no_reassert_while_cover_moving(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule()]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open"}, 1000.0)
+        for state in ("opening", "closing"):
+            _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": state},
+                                 1010.0)
+            self.assertEqual(fires, [])                           # in transit
+
+    def test_no_reassert_on_no_reading(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule()]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open"}, 1000.0)
+        for states in ({"sensor.t": "40", "cover.a": "unavailable"},
+                       {"sensor.t": "40", "cover.a": "unknown"},
+                       {"sensor.t": "40", "cover.a": ""},
+                       {"sensor.t": "40"}):                       # missing key
+            _, fires = self._run(rt, g, states, 1010.0)
+            self.assertEqual(fires, [])                           # fail-safe
+
+    def test_reassert_respects_cooldown(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule(cooldown=300)]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open"}, 1000.0)
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "closed"},
+                             1100.0)
+        self.assertEqual(fires, [])                               # within cooldown
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "closed"},
+                             1300.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # 300 s elapsed
+
+    def test_reassert_disabled_by_option(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule()]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open"}, 1000.0)
+        ev, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "closed"},
+                              1010.0, reassert_enabled=False)
+        self.assertFalse(ev.hits[0].reassert)                     # check off
+        self.assertEqual(fires, [])                               # v0.12.0 behavior
+
+    def test_shadowed_opener_does_not_reassert(self):
+        eg = {"eg1": {"id": "eg1", "name": "1", "members": ["cover.a"]}}
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=300,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg1"}]),
+            mk_rule(id="r_open", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.t", op="gt", value=29.0)),
+                    actions=[{"kind": "cover_open", "group": "eg1"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "sensor.rain": "沒下雨",
+                          "cover.a": "open"}, 1000.0, eg=eg)
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        # rain starts (closer matches + claims, duration pending) and the
+        # cover is closed manually → opener diverged but SHADOWED
+        _, fires = self._run(rt, g, {"sensor.t": "40", "sensor.rain": "下雨中",
+                                     "cover.a": "closed"}, 1010.0, eg=eg)
+        self.assertEqual(fires, [])
+        self.assertTrue(rt["r_open"]["fired_episode"])            # still latched
+
+    def test_matched_closer_reasserts_on_manual_open(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "target": "cover.a"}]),
+        ]})
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.rain": "下雨中",
+                                     "cover.a": "closed"}, 1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])
+        # cover manually opened while the rain keeps demanding closed
+        ev, fires = self._run(rt, g, {"sensor.rain": "下雨中",
+                                      "cover.a": "open"}, 1010.0)
+        self.assertTrue(ev.hits[0].reassert)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])  # closes again
+        self.assertEqual(rt["r_close"]["fired_count"], 2)
+
+    def test_group_action_any_member_diverged(self):
+        eg = {"eg1": {"id": "eg1", "name": "1",
+                      "members": ["cover.a", "cover.b"]}}
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule(group="eg1")]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open",
+                          "cover.b": "open"}, 1000.0, eg=eg)
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "open",
+                                     "cover.b": "closed"}, 1010.0, eg=eg)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # any member
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "cover.a": "open",
+                          "cover.b": "open"}, 1000.0, eg=eg)
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "open",
+                                     "cover.b": "open"}, 1010.0, eg=eg)
+        self.assertEqual(fires, [])                               # consistent
+
+    def test_device_kind_divergence(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule(kind="device_turn_on",
+                                                      target="fan.a")]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40", "fan.a": "on"}, 1000.0)
+        _, fires = self._run(rt, g, {"sensor.t": "40", "fan.a": "on"}, 1010.0)
+        self.assertEqual(fires, [])
+        _, fires = self._run(rt, g, {"sensor.t": "40", "fan.a": "off"}, 1020.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])
+
+    def test_neutral_kinds_never_reassert(self):
+        cases = [
+            ({"kind": "cover_stop", "target": "cover.a"}, "cover.a", "closed"),
+            ({"kind": "cover_set_position", "target": "cover.a",
+              "data": {"position": 50}}, "cover.a", "closed"),
+            ({"kind": "device_toggle", "target": "fan.a"}, "fan.a", "off"),
+            ({"kind": "shared_demand_on", "target": "pump.a"}, "pump.a", "off"),
+        ]
+        for action, ent, state in cases:
+            g = validate_group({"id": "g", "name": "G", "rules": [
+                mk_rule(id="r_x", cooldown=0, duration_seconds=0,
+                        conditions=grp_raw(
+                            cond_raw(sensor="sensor.t", op="gt", value=29.0)),
+                        actions=[action]),
+            ]})
+            rt: dict = {}
+            self._run(rt, g, {"sensor.t": "40", ent: state}, 1000.0)
+            self.assertTrue(rt["r_x"]["fired_episode"])
+            _, fires = self._run(rt, g, {"sensor.t": "40", ent: state}, 1010.0)
+            self.assertEqual(fires, [], action["kind"])
+        # judgment-lane rule: no actuation target at all
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_j", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.t", op="gt", value=29.0)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.t": "40"}, 1000.0)
+        ev, fires = self._run(rt, g, {"sensor.t": "40"}, 1010.0)
+        self.assertFalse(ev.hits[0].reassert)
+        self.assertEqual(fires, [])
+
+    def test_unfired_diverged_rule_fires_normally(self):
+        g = validate_group({"id": "g", "name": "G",
+                            "rules": [self._open_rule()]})
+        rt: dict = {}
+        _, fires = self._run(rt, g, {"sensor.t": "40", "cover.a": "closed"},
+                             1000.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # first fire
+        self.assertEqual(rt["r_open"]["fired_count"], 1)
+
+    def test_targets_diverged_unit(self):
+        rule = self._open_rule(group="eg1")
+        eg = {"eg1": {"id": "eg1", "name": "1",
+                      "members": ["cover.a", "cover.b"]}}
+        self.assertTrue(targets_diverged(rule, {"cover.a": "open",
+                                                "cover.b": "closed"}, eg))
+        self.assertFalse(targets_diverged(rule, {"cover.a": "open",
+                                                 "cover.b": "open"}, eg))
+        self.assertFalse(targets_diverged(rule, {}, None))        # dangling
 
 
 if __name__ == "__main__":

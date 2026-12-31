@@ -29,6 +29,11 @@ Safety invariants (M8 parity, carried over):
 - A control rule that FIRES resets the match episodes of opposite-polarity
   rivals on overlapping drive targets (v0.12.0): a physical interruption by a
   rival rule re-arms the interrupted side instead of latching it shut.
+- A control rule whose condition keeps matching but whose drive target sits
+  in the settled WRONG state re-asserts (once per cooldown) while
+  ``reassert_enabled`` (v0.13.0): a manual/legacy intervention does not
+  permanently defeat the rule's intent. No-reading and in-transit cover
+  states never diverge.
 """
 from __future__ import annotations
 
@@ -36,14 +41,16 @@ from dataclasses import dataclass, field
 
 try:  # package import (runtime)
     from .const import (
-        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, NO_READING, OPEN_REQUEST_KINDS,
+        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, COVER_MOVING_STATES,
+        EXPECTED_TARGET_STATE, NO_READING, OPEN_REQUEST_KINDS,
     )
     from .rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
     )
 except ImportError:  # flat import — unit tests add the component dir
     from const import (
-        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, NO_READING, OPEN_REQUEST_KINDS,
+        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, COVER_MOVING_STATES,
+        EXPECTED_TARGET_STATE, NO_READING, OPEN_REQUEST_KINDS,
     )
     from rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
@@ -63,6 +70,7 @@ class RuleHit:
     actionable: bool = False
     shadowed: bool = False
     snapshots: tuple = ()
+    reassert: bool = False   # v0.13.0: drive target settled in wrong state
 
 
 @dataclass(frozen=True)
@@ -409,13 +417,66 @@ def request_polarities(rule) -> frozenset:
     return frozenset(pol)
 
 
+def _eg_member_list(group_id, entity_groups) -> tuple:
+    """Entity-group members for target expansion — empty when the reference
+    dangles (a dangling group never diverges, mirroring its zero claim)."""
+    row = (entity_groups or {}).get(group_id)
+    if row is None:
+        return ()
+    if isinstance(row, dict):
+        return tuple(str(m) for m in (row.get("members") or ()))
+    return tuple(str(m) for m in (getattr(row, "members", None) or ()))
+
+
+def _state_diverges(state, expected: str, kind: str) -> bool:
+    """True when a SETTLED state contradicts what ``kind`` requests.
+
+    No-reading states (missing/unknown/unavailable) never diverge — an
+    unavailable target must not trigger a re-drive (same fail-safe
+    invariant as conditions). Covers in transit (opening/closing) are
+    already moving toward the request and never diverge.
+    """
+    if state in NO_READING:
+        return False
+    if kind.startswith("cover_") and state in COVER_MOVING_STATES:
+        return False
+    return state != expected
+
+
+def targets_diverged(rule, states, entity_groups=None) -> bool:
+    """True when any checkable drive target sits in the settled WRONG state.
+
+    v0.13.0 state-aware re-assertion. Only kinds with a stable expected
+    state (``EXPECTED_TARGET_STATE``) participate; entity-group actions
+    expand to members and ANY diverged member counts. A re-assertion is an
+    ordinary fire — duration, cooldown and the per-target firewall still
+    gate it, and the entry option ``reassert_enabled`` switches the whole
+    check off (exact v0.12.0 episode-latch behavior).
+    """
+    for action in rule.actions:
+        expected = EXPECTED_TARGET_STATE.get(action.kind)
+        if expected is None:
+            continue
+        if action.group:
+            candidates = _eg_member_list(action.group, entity_groups)
+        elif action.target:
+            candidates = (action.target,)
+        else:
+            continue
+        for target in candidates:
+            if _state_diverges(states.get(target), expected, action.kind):
+                return True
+    return False
+
+
 # --------------------------------------------------------------------------
 # Group evaluation (dual lane)
 # --------------------------------------------------------------------------
 
 def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
                    prev=None, duration_since=None, now=0.0,
-                   last_fired=None, entity_groups=None, attrs=None):
+                   last_fired=None, entity_groups=None, attrs=None,
+                   reassert_enabled=True):
     """One evaluation pass over a group's ordered rule chain.
 
     ``prev`` maps rule_id → last level-match (edge history); ``duration_since``
@@ -423,8 +484,12 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
     maps rule_id → last side-effect timestamp (cooldown). All maps default to
     empty (fresh history). ``entity_groups`` maps entity-group id → stored row
     so actuation ``group`` references expand to member entity_ids for the
-    per-target control firewall (v0.7.0); without it a group reference falls
-    back to claiming the group id itself.
+    per-target control firewall (v0.7.0); without it a group reference
+    falls back to claiming the group id itself.
+
+    ``reassert_enabled`` (v0.13.0) switches the state-aware re-assertion
+    check off — with it False no hit carries ``reassert`` and the fire
+    policy behaves exactly like v0.12.0.
     """
     prev = prev or {}
     duration_since = duration_since or {}
@@ -478,6 +543,8 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
             rule=rule, lane=lane, matched=True, edge=is_edge,
             qualified=qualified, cooldown_ok=cd_ok,
             actionable=actionable, shadowed=shadowed,
+            reassert=(reassert_enabled and lane == "control"
+                      and targets_diverged(rule, states, entity_groups)),
             snapshots=tuple(snaps),
         )
         hits.append(hit)
@@ -549,7 +616,12 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
     FIRES also clears the episode of every opposite-polarity rival on
     overlapping drive targets (the ``episode_resets`` pairs from
     :func:`evaluate_group`) — the physical interruption re-arms the
-    interrupted side instead of latching it shut. ``runtime`` maps rule_id →
+    interrupted side instead of latching it shut. v0.13.0 state-aware
+    re-assertion: a LATCHED hit whose drive target sits in the settled
+    wrong state (``hit.reassert``) fires again — an ordinary fire bounded
+    by the same duration/cooldown/firewall gates, so a manual or legacy
+    intervention gets undone once the cooldown expires instead of
+    permanently defeating the rule. ``runtime`` maps rule_id →
     the row from :func:`new_runtime_entry` (created on demand); rows for
     rules absent from this evaluation are left untouched (stale ids are
     pruned by the caller). Mutates ``runtime`` in place — the runtime
@@ -579,8 +651,9 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
         if hit.shadowed or not hit.qualified or not hit.cooldown_ok:
             continue
         rt = runtime.setdefault(hit.rule.id, new_runtime_entry())
-        if rt["fired_episode"]:
-            continue                      # once per episode
+        if rt["fired_episode"] and not hit.reassert:
+            continue                      # once per episode — v0.13.0: a
+                                          # diverged-target hit re-asserts
         rt["fired_episode"] = True
         rt["last_fired"] = now
         rt["fired_count"] = int(rt.get("fired_count", 0)) + 1

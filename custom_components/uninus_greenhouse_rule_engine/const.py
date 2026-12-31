@@ -57,6 +57,18 @@ OFF_KINDS = ("cover_close", "device_turn_off", "shared_demand_off")
 # cover_set_position, device_toggle) carry no polarity.
 OPEN_REQUEST_KINDS = ("cover_open", "device_turn_on")
 CLOSE_REQUEST_KINDS = ("cover_close", "device_turn_off")
+# State-aware re-assertion (v0.13.0): the settled state each actuation kind
+# expects on its target. Kinds absent from this map (cover_stop,
+# cover_set_position, device_toggle, shared_demand_*) never re-assert.
+EXPECTED_TARGET_STATE = {
+    "cover_open": "open",
+    "cover_close": "closed",
+    "device_turn_on": "on",
+    "device_turn_off": "off",
+}
+# Cover states meaning the target is already moving toward the request —
+# the divergence check must not re-fire while a cover is in transit.
+COVER_MOVING_STATES = ("opening", "closing")
 ON_FAILURE_MODES = ("stop", "continue")
 SOURCE_LOSS_POLICIES = ("hold", "stop", "alarm")
 
@@ -92,6 +104,12 @@ DEFAULT_NAME = "溫室規則引擎"
 # entry options, default OFF. M1 is the read path — the option is read and
 # surfaced but gates nothing until M2's executor lands.
 CONF_ACTUATION_ENABLED = "actuation_enabled"
+# State-aware re-assertion (v0.13.0): entry option, default ON. When a
+# control rule's condition keeps matching but its drive target sits in the
+# settled WRONG state (manual/legacy intervention), the engine may re-fire
+# that rule — gated by its own duration/cooldown — to restore the rule's
+# intent. OFF restores the v0.12.0 episode-latch behavior exactly.
+CONF_REASSERT_ENABLED = "reassert_enabled"
 
 # Auto-backup (v0.5.0): periodic full-file snapshots of the engine storage
 # payload to a config-relative directory, rotating the newest `keep` per
