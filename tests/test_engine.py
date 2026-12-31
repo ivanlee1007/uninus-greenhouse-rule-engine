@@ -950,5 +950,279 @@ class TestAttributeCondition(unittest.TestCase):
         self.assertEqual(len(ev2.hits), 0)
 
 
+class TestOpposingFireEpisodeReset(unittest.TestCase):
+    """v0.12.0 — a FIRED control rule resets the latched episodes of
+    opposite-polarity rivals on overlapping drive targets (the 2026-12-31
+    production incident: a rain-close fire latched every zone-open episode
+    shut for 17+ hours while the open condition stayed continuously true)."""
+
+    EG = {
+        "eg_all": {"id": "eg_all", "name": "全部",
+                   "members": ["cover.a", "cover.b", "cover.c"]},
+        "eg_z3": {"id": "eg_z3", "name": "3區", "members": ["cover.c"]},
+    }
+
+    def _group(self):
+        return validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg_all"}]),
+            mk_rule(id="r_open", cooldown=0, duration_seconds=180,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "group": "eg_z3"}]),
+        ]})
+
+    def _run(self, runtime, group, states, now, eg=None, **evkw):
+        prev = {rid: rt.get("prev") for rid, rt in runtime.items()}
+        since = {rid: rt.get("since") for rid, rt in runtime.items()}
+        last = {rid: rt.get("last_fired") for rid, rt in runtime.items()}
+        ev = evaluate_group(group, states, {}, prev=prev, duration_since=since,
+                            now=now, last_fired=last,
+                            entity_groups=eg if eg is not None else self.EG,
+                            **evkw)
+        return ev, apply_fire_policy(ev, runtime, now)
+
+    def test_request_polarities(self):
+        r_open = mk_rule(actions=[{"kind": "cover_open", "target": "cover.a"}])
+        r_mix = mk_rule(actions=[{"kind": "cover_open", "target": "cover.a"},
+                                 {"kind": "cover_close", "target": "cover.b"}])
+        r_neutral = mk_rule(actions=[{"kind": "cover_stop", "target": "cover.a"}])
+        r_demand = mk_rule(actions=[{"kind": "shared_demand_on",
+                                     "target": "pump.a"}])
+        self.assertEqual(engine.request_polarities(r_open), frozenset({"open"}))
+        self.assertEqual(engine.request_polarities(r_mix),
+                         frozenset({"open", "close"}))
+        self.assertEqual(engine.request_polarities(r_neutral), frozenset())
+        self.assertEqual(engine.request_polarities(r_demand), frozenset())
+
+    def test_fired_closer_resets_latched_opener(self):
+        g = self._group()
+        rt: dict = {}
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"},
+                              1000.0)
+        self.assertEqual(fires, [])                             # pending duration
+        _, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"},
+                             1200.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # 200 s ≥ 180
+        self.assertTrue(rt["r_open"]["fired_episode"])            # latched
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                              1300.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])  # rain fires
+        self.assertEqual(ev.episode_resets, (("r_close", "r_open"),))
+        self.assertIsNone(rt["r_open"]["since"])                   # released…
+        self.assertFalse(rt["r_open"]["fired_episode"])
+        _, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                             1400.0)
+        self.assertEqual(fires, [])                               # shadowed
+        self.assertFalse(rt["r_open"]["fired_episode"])
+        _, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"},
+                             1500.0)
+        self.assertEqual(fires, [])                               # re-qualifying
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"},
+                              1650.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])  # re-asserts
+        self.assertEqual(rt["r_open"]["fired_count"], 2)
+        self.assertEqual(rt["r_open"]["last_fired"], 1650.0)
+
+    def test_matched_but_unfired_closer_does_not_reset(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=300,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg_all"}]),
+            mk_rule(id="r_open", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "group": "eg_z3"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0)
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"}, 1100.0)
+        # r_close matched + claimed, but duration 300 pending → never fired
+        self.assertFalse(rt["r_close"]["fired_episode"])
+        self.assertTrue(rt["r_open"]["fired_episode"])      # episode untouched
+        self.assertEqual(rt["r_open"]["since"], 1000.0)
+        _, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"},
+                             1200.0)
+        self.assertEqual(fires, [])                         # rain stopped early
+        self.assertTrue(rt["r_open"]["fired_episode"])      # stays latched
+
+    def test_disjoint_targets_no_reset(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg_all"}]),
+            mk_rule(id="r_open", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "target": "cover.z"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0)
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                              1100.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])
+        self.assertEqual(ev.episode_resets, ())             # {a,b,c} ∩ {z} = ∅
+        self.assertTrue(rt["r_open"]["fired_episode"])
+
+    def test_same_polarity_no_reset(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_open1", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "group": "eg_z3"}]),
+            mk_rule(id="r_open2", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.t3", op="ge", value=26.0)),
+                    actions=[{"kind": "cover_open", "target": "cover.c"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "50", "sensor.t3": "30"}, 1000.0)
+        self.assertEqual(rt["r_open2"]["fired_count"], 1)   # latches on cover.c
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.t3": "30"},
+                              1100.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open1"])
+        self.assertEqual(ev.episode_resets, ())             # open↔open: no pair
+        self.assertTrue(rt["r_open2"]["fired_episode"])     # stays latched
+
+    def test_shadowed_closer_does_not_reset(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r1", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.w", op="gt",
+                                                value=10.0)),
+                    actions=[{"kind": "cover_close", "target": "cover.x"}]),
+            mk_rule(id="r2", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(cond_raw(sensor="sensor.v", op="gt",
+                                                value=10.0)),
+                    actions=[{"kind": "cover_close", "target": "cover.x"},
+                             {"kind": "cover_close", "target": "cover.y"}]),
+            mk_rule(id="r3", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "target": "cover.y"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.w": "5", "sensor.v": "5", "sensor.h3": "80"},
+                  1000.0)
+        self.assertTrue(rt["r3"]["fired_episode"])           # r3 latches on y
+        ev, fires = self._run(rt, g, {"sensor.w": "20", "sensor.v": "20",
+                                      "sensor.h3": "80"}, 1100.0)
+        # r1 claims cover.x → fires; r2 matches but is SHADOWED (x overlap)
+        self.assertEqual([h.rule.id for h in fires], ["r1"])
+        # r3 (non-shadowed opener) legitimately pairs as a FUTURE interrupter
+        # of r2 — but r2 is shadowed, so it never claims and never generates
+        # a pair: the protected direction is (r2 → r3), which must be absent.
+        self.assertFalse(any(c == "r2" for c, _ in ev.episode_resets))
+        self.assertTrue(rt["r3"]["fired_episode"])           # shadowed r2 no reset
+
+    def test_judgment_rival_never_reset(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg_all"}]),
+            mk_rule(id="r_alarm", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "fire_event", "event_type": "e"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0)
+        self.assertTrue(rt["r_alarm"]["fired_episode"])
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                              1100.0)
+        self.assertEqual(ev.episode_resets, ())             # judgment: no polarity
+        self.assertTrue(rt["r_alarm"]["fired_episode"])
+        self.assertEqual(rt["r_alarm"]["since"], 1000.0)
+
+    def test_device_polarity_pair_resets(self):
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_off", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "device_turn_off", "target": "fan.a"}]),
+            mk_rule(id="r_on", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "device_turn_on", "target": "fan.a"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0)
+        self.assertEqual(rt["r_on"]["fired_count"], 1)
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"}, 1100.0)
+        self.assertFalse(rt["r_on"]["fired_episode"])       # r_off fired → released
+        self.assertIsNone(rt["r_on"]["since"])
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1200.0)
+        self.assertEqual(rt["r_on"]["fired_count"], 2)      # re-asserts
+
+    def test_entity_group_expansion_overlaps_direct_target(self):
+        eg = {"eg1": {"id": "eg1", "name": "1",
+                      "members": ["cover.a", "cover.b"]}}
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg1"}]),
+            mk_rule(id="r_open", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "target": "cover.b"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0,
+                  eg=eg)
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                              1100.0, eg=eg)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])
+        self.assertEqual(ev.episode_resets, (("r_close", "r_open"),))
+        self.assertFalse(rt["r_open"]["fired_episode"])     # members ∋ cover.b
+
+    def test_refresh_path_never_resets(self):
+        g = self._group()
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1000.0)
+        self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "沒下雨"}, 1200.0)
+        self.assertTrue(rt["r_open"]["fired_episode"])
+        prev = {rid: row.get("prev") for rid, row in rt.items()}
+        since = {rid: row.get("since") for rid, row in rt.items()}
+        last = {rid: row.get("last_fired") for rid, row in rt.items()}
+        ev = evaluate_group(g, {"sensor.h3": "80", "sensor.rain": "下雨中"}, {},
+                            prev=prev, duration_since=since, now=1300.0,
+                            last_fired=last, entity_groups=self.EG)
+        self.assertEqual(ev.episode_resets, (("r_close", "r_open"),))
+        fires = apply_fire_policy(ev, rt, 1300.0, fire=False)  # config refresh
+        self.assertEqual(fires, [])
+        self.assertTrue(rt["r_open"]["fired_episode"])      # untouched
+        self.assertEqual(rt["r_open"]["since"], 1000.0)     # episode anchor kept
+
+    def test_fired_opener_releases_shadowed_latched_closer(self):
+        # chain order flipped: the OPEN rule sits earlier — it fires while the
+        # closer stays matched (shadowed); the closer's latched episode is
+        # released so it re-asserts (closes) once the opener's condition drops.
+        g = validate_group({"id": "g", "name": "G", "rules": [
+            mk_rule(id="r_open", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(
+                        cond_raw(sensor="sensor.h3", op="ge", value=70.0)),
+                    actions=[{"kind": "cover_open", "group": "eg_z3"}]),
+            mk_rule(id="r_close", cooldown=0, duration_seconds=0,
+                    conditions=grp_raw(state_raw()),
+                    actions=[{"kind": "cover_close", "group": "eg_z3"}]),
+        ]})
+        rt: dict = {}
+        self._run(rt, g, {"sensor.h3": "50", "sensor.rain": "下雨中"}, 1000.0)
+        self.assertEqual(rt["r_close"]["fired_count"], 1)   # closer fires+latches
+        ev, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                              1100.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_open"])
+        self.assertEqual(ev.episode_resets, (("r_open", "r_close"),))
+        self.assertFalse(rt["r_close"]["fired_episode"])    # released while shadowed
+        _, fires = self._run(rt, g, {"sensor.h3": "80", "sensor.rain": "下雨中"},
+                             1200.0)
+        self.assertEqual(fires, [])                         # shadowed: stays quiet
+        ev, fires = self._run(rt, g, {"sensor.h3": "50", "sensor.rain": "下雨中"},
+                              1300.0)
+        self.assertEqual([h.rule.id for h in fires], ["r_close"])  # re-asserts
+
+
 if __name__ == "__main__":
     unittest.main()

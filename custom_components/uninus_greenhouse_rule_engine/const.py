@@ -45,6 +45,18 @@ SHARED_DEMAND_KINDS = ("shared_demand_on", "shared_demand_off")
 # IT started; an observed stable OFF state also ends the tracking).
 ON_KINDS = ("cover_open", "device_turn_on", "shared_demand_on")
 OFF_KINDS = ("cover_close", "device_turn_off", "shared_demand_off")
+# Episode-reset polarity (v0.12.0): kinds that ask for the target OPEN vs.
+# the kinds that ask for it CLOSED. When a control-lane rule FIRES, the match
+# episodes of same-group rules carrying the OPPOSITE polarity on OVERLAPPING
+# drive targets are reset (since/fired_episode) — a rival rule physically
+# interrupting the target must not leave a latched episode suppressing
+# re-assertion (2026-12-31 production incident: a rain-close fire latched
+# every zone-open episode shut for 17+ hours while its condition stayed true).
+# Shared-demand kinds are EXCLUDED (multi-group aggregation routes separately
+# and never resets device episodes); neutral kinds (cover_stop,
+# cover_set_position, device_toggle) carry no polarity.
+OPEN_REQUEST_KINDS = ("cover_open", "device_turn_on")
+CLOSE_REQUEST_KINDS = ("cover_close", "device_turn_off")
 ON_FAILURE_MODES = ("stop", "continue")
 SOURCE_LOSS_POLICIES = ("hold", "stop", "alarm")
 

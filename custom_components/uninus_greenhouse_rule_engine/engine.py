@@ -26,18 +26,25 @@ Safety invariants (M8 parity, carried over):
   drive; an unresolvable threshold/entity target never matches.
 - An empty condition group never matches (a rule must never fire on nothing).
 - Edge triggers never fire on unknown history (``previous=None``).
+- A control rule that FIRES resets the match episodes of opposite-polarity
+  rivals on overlapping drive targets (v0.12.0): a physical interruption by a
+  rival rule re-arms the interrupted side instead of latching it shut.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
 try:  # package import (runtime)
-    from .const import ACTUATION_KINDS, NO_READING
+    from .const import (
+        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, NO_READING, OPEN_REQUEST_KINDS,
+    )
     from .rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
     )
 except ImportError:  # flat import — unit tests add the component dir
-    from const import ACTUATION_KINDS, NO_READING
+    from const import (
+        ACTUATION_KINDS, CLOSE_REQUEST_KINDS, NO_READING, OPEN_REQUEST_KINDS,
+    )
     from rules import (
         ConditionGroup, Rule, RuleGroup, rule_lane, serialize_target,
     )
@@ -70,12 +77,20 @@ class GroupEvaluation:
     (before edge transformation) — the runtime feed for bookkeeping: edge
     history (``prev``) and duration episodes (``since``) both track level
     state, not edge state.
+
+    ``episode_resets`` (v0.12.0) carries (closer_id, rival_id) candidate
+    pairs: a control rule that matched AND claimed its targets this pass is
+    paired with every enabled rule of the OPPOSITE request polarity on
+    overlapping drive targets. apply_fire_policy consumes a pair only when
+    the closer actually FIRED — matched-but-gated or shadowed closers never
+    moved anything, so they never consume episodes.
     """
 
     group_id: str = ""
     hits: tuple = ()
     control_hit: object = None
     levels: dict = field(default_factory=dict)
+    episode_resets: tuple = ()
 
 
 # --------------------------------------------------------------------------
@@ -376,6 +391,24 @@ def control_targets(rule, entity_groups=None) -> frozenset:
     return frozenset(out)
 
 
+def request_polarities(rule) -> frozenset:
+    """End-states a rule's actions ask for: a subset of {"open", "close"}.
+
+    v0.12.0 opposing-fire episode reset keys off this: cover_open /
+    device_turn_on request "open", cover_close / device_turn_off request
+    "close". Neutral kinds (cover_stop, cover_set_position, device_toggle)
+    and shared-demand kinds carry no polarity; a mixed-action rule can
+    request both.
+    """
+    kinds = {a.kind for a in rule.actions}
+    pol = set()
+    if kinds & set(OPEN_REQUEST_KINDS):
+        pol.add("open")
+    if kinds & set(CLOSE_REQUEST_KINDS):
+        pol.add("close")
+    return frozenset(pol)
+
+
 # --------------------------------------------------------------------------
 # Group evaluation (dual lane)
 # --------------------------------------------------------------------------
@@ -451,8 +484,41 @@ def evaluate_group(group, states, thresholds, *, actuation_enabled=True,
         if lane == "control" and not shadowed and control_hit is None:
             control_hit = hit
 
+    # --- Opposing-fire episode reset candidates (v0.12.0) --------------------
+    # Claimed (non-shadowed) control hits are the physical interrupters; pair
+    # each with the enabled rules of OPPOSITE request polarity whose drive
+    # targets overlap. The reset itself is consumed by apply_fire_policy and
+    # happens only for closers that actually FIRED.
+    episode_resets: list = []
+    claimers = [h for h in hits if h.lane == "control" and not h.shadowed]
+    if claimers:
+        by_id = {r.id: r for r in group.rules}
+        rival_cache: dict = {}
+        for h in claimers:
+            c = by_id[h.rule.id]
+            c_pol = request_polarities(c)
+            if not c_pol:
+                continue
+            c_targets = control_targets(c, entity_groups)
+            for o in group.rules:
+                if o.id == c.id or not o.enabled:
+                    continue
+                if o.id not in rival_cache:
+                    o_pol = request_polarities(o)
+                    rival_cache[o.id] = (
+                        o_pol,
+                        control_targets(o, entity_groups) if o_pol else frozenset(),
+                    )
+                o_pol, o_targets = rival_cache[o.id]
+                if not o_pol or not (o_targets & c_targets):
+                    continue
+                if (("close" in c_pol and "open" in o_pol)
+                        or ("open" in c_pol and "close" in o_pol)):
+                    episode_resets.append((c.id, o.id))
+
     return GroupEvaluation(group_id=group.id, hits=tuple(hits),
-                           control_hit=control_hit, levels=levels)
+                           control_hit=control_hit, levels=levels,
+                           episode_resets=tuple(episode_resets))
 
 
 # --------------------------------------------------------------------------
@@ -479,10 +545,15 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
     for the current match episode. Level rules re-arm when they stop matching
     (``fired_episode`` resets, ``since`` clears); edge rules fire once per
     transition because ``edge_fires`` only hits on transitions and the
-    episode re-arms on non-match. ``runtime`` maps rule_id → the row from
-    :func:`new_runtime_entry` (created on demand); rows for rules absent
-    from this evaluation are left untouched (stale ids are pruned by the
-    caller). Mutates ``runtime`` in place — the runtime persists it.
+    episode re-arms on non-match. v0.12.0 opposing-fire reset: a hit that
+    FIRES also clears the episode of every opposite-polarity rival on
+    overlapping drive targets (the ``episode_resets`` pairs from
+    :func:`evaluate_group`) — the physical interruption re-arms the
+    interrupted side instead of latching it shut. ``runtime`` maps rule_id →
+    the row from :func:`new_runtime_entry` (created on demand); rows for
+    rules absent from this evaluation are left untouched (stale ids are
+    pruned by the caller). Mutates ``runtime`` in place — the runtime
+    persists it.
 
     ``fire=False`` runs the bookkeeping pass (prev/since sync, episode
     re-arm) but returns no fires and never touches ``last_fired`` /
@@ -514,4 +585,20 @@ def apply_fire_policy(evaluation, runtime: dict, now: float,
         rt["last_fired"] = now
         rt["fired_count"] = int(rt.get("fired_count", 0)) + 1
         fires.append(hit)
+    # --- Opposing-fire episode reset (v0.12.0) --------------------------------
+    # Every rival whose episode was just interrupted by a FIRED opposite-
+    # polarity closer gets a FULL episode reset (since cleared, fired_episode
+    # released): it re-qualifies from scratch and re-asserts once the
+    # interruption ends. Runs after the fire loop — a fired closer's
+    # overlapping rivals are shadowed in the same pass and can never appear
+    # in ``fires`` beside it. The fire=False refresh path returns above and
+    # never resets.
+    if fires and evaluation.episode_resets:
+        fired_ids = {f.rule.id for f in fires}
+        for closer_id, rival_id in evaluation.episode_resets:
+            if closer_id not in fired_ids:
+                continue
+            rt = runtime.setdefault(rival_id, new_runtime_entry())
+            rt["since"] = None
+            rt["fired_episode"] = False
     return fires
